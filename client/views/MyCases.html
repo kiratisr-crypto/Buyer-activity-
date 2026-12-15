@@ -1,0 +1,1385 @@
+<script>
+/**
+ * MyCases — the landing page: the Cases this buyer owns, what is overdue, and
+ * which of them already carry the PR number that closes them (SPEC §8.1).
+ */
+(function () {
+
+  var filters = { scope: 'mine', status: '', budgetType: '', from: '', to: '', q: '' };
+  var scopeCache = {}; // เก็บข้อมูลงานแยกตาม scope ('mine' | 'all') ไว้กรองทันทีบนหน้าจอ
+  var preloadAllInFlight = false; // ป้องกันการยิงโหลด 'all' ซ้ำซ้อนเบื้องหลัง
+
+  /** Mirrors CaseService.OTHER_BUDGET_TYPE — the server is what enforces it. */
+  var OTHER_BUDGET_TYPE = 'OTHER';
+
+  var CALENDAR_ICON_SVG =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+      '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>' +
+      '<line x1="16" y1="2" x2="16" y2="6"></line>' +
+      '<line x1="8" y1="2" x2="8" y2="6"></line>' +
+      '<line x1="3" y1="10" x2="21" y2="10"></line>' +
+    '</svg>';
+
+  var CLEAR_ICON_SVG =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+      '<line x1="18" y1="6" x2="6" y2="18"></line>' +
+      '<line x1="6" y1="6" x2="18" y2="18"></line>' +
+    '</svg>';
+
+  // โหลด Flatpickr CSS & JS อัตโนมัติสำหรับปฏิทินเลือกวันที่
+  function ensureFlatpickr(callback) {
+    if (!document.querySelector('link[data-fp-css]')) {
+      var link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = 'https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css';
+      link.setAttribute('data-fp-css', '1');
+      document.head.appendChild(link);
+    }
+    if (!document.querySelector('style[data-fp-custom]')) {
+      var st = document.createElement('style');
+      st.setAttribute('data-fp-custom', '1');
+      st.textContent =
+        '.fp-wrap{position:relative;display:flex;align-items:center;width:100%}' +
+        '.fp-wrap input{width:100%;padding-right:36px;cursor:pointer;background:#fff}' +
+        '.fp-wrap.has-clear input{padding-right:58px}' +
+        '.fp-wrap .fp-actions{position:absolute;right:8px;display:inline-flex;align-items:center;gap:2px}' +
+        '.fp-wrap .fp-icon{display:inline-flex;align-items:center;justify-content:center;color:#475569;cursor:pointer;padding:3px;border-radius:4px}' +
+        '.fp-wrap .fp-icon:hover{color:#0f172a;background:#f1f5f9}';
+      document.head.appendChild(st);
+    }
+    if (typeof flatpickr !== 'undefined') {
+      callback();
+      return;
+    }
+    var existing = document.querySelector('script[data-fp-js]');
+    if (existing) {
+      existing.addEventListener('load', callback);
+      return;
+    }
+    var s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/flatpickr';
+    s.setAttribute('data-fp-js', '1');
+    s.onload = callback;
+    document.head.appendChild(s);
+  }
+
+  function toDisplayDate(val) {
+    var ymd = App.toInputDate(val);
+    if (!ymd) return '';
+    var p = ymd.split('-');
+    return p.length === 3 ? (p[2] + '/' + p[1] + '/' + p[0]) : ymd;
+  }
+
+  function parseDisplayDateOnly(str, fp) {
+    var pad = function (n) { return n < 10 ? '0' + n : String(n); };
+    if (fp && fp.selectedDates && fp.selectedDates.length > 0) {
+      var d = fp.selectedDates[0];
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    }
+    var s = String(str || '').trim();
+    if (!s) return '';
+    var m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (m) {
+      return m[3] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+    }
+    return s;
+  }
+
+  function wireCaseDatePickers(form) {
+    ensureFlatpickr(function () {
+      if (typeof flatpickr === 'undefined') return;
+      var reqWrap = form.querySelector('#reqDateFpWrap');
+      if (reqWrap && !reqWrap._fp) {
+        reqWrap._fp = flatpickr(reqWrap, {
+          wrap: true,
+          enableTime: false,
+          dateFormat: 'd/m/Y',
+          allowInput: false
+        });
+      }
+      var dueWrap = form.querySelector('#dueDateFpWrap');
+      if (dueWrap && !dueWrap._fp) {
+        dueWrap._fp = flatpickr(dueWrap, {
+          wrap: true,
+          enableTime: false,
+          dateFormat: 'd/m/Y',
+          allowInput: false
+        });
+      }
+    });
+  }
+
+  function syncCaseDatePickersFromValues(form) {
+    ['#reqDateFpWrap', '#dueDateFpWrap'].forEach(function (sel) {
+      var wrap = form.querySelector(sel);
+      if (!wrap || !wrap._fp) return;
+      var inp = wrap.querySelector('input');
+      if (inp && inp.value) {
+        var ymd = parseDisplayDateOnly(inp.value, null);
+        if (ymd) wrap._fp.setDate(ymd, false);
+      } else {
+        wrap._fp.clear();
+      }
+    });
+  }
+
+  function wireFilterDatePickers(host) {
+    ensureFlatpickr(function () {
+      if (typeof flatpickr === 'undefined') return;
+      ['#fFromFpWrap', '#fToFpWrap'].forEach(function (sel) {
+        var wrap = host.querySelector(sel);
+        if (!wrap || wrap._fp) return;
+        var inp = wrap.querySelector('input');
+        var initialVal = inp ? inp.value : '';
+        wrap._fp = flatpickr(wrap, {
+          wrap: true,
+          enableTime: false,
+          dateFormat: 'd/m/Y',
+          allowInput: false,
+          onChange: function () {
+            syncFiltersFromDom(host);
+            applyLocalFilter(host);
+          }
+        });
+        if (initialVal) {
+          var ymd = parseDisplayDateOnly(initialVal, null);
+          if (ymd) wrap._fp.setDate(ymd, false);
+        }
+      });
+    });
+  }
+
+  function render(host) {
+    ensureFlatpickr(function () {});
+    host.innerHTML = shell();
+    bindFilters(host);
+    var newCase = host.querySelector('#newCaseBtn');
+    if (newCase) newCase.onclick = function () { openNewCaseDialog(host); };
+    load(host, false);
+  }
+
+  function shell() {
+    var canCreate = App.state.permissions.canCreateCase;
+    return '' +
+      '<div class="page-title">' +
+        '<h2>งานของฉัน</h2>' +
+        '<span class="spacer"></span>' +
+        '<button type="button" id="refreshCasesBtn">รีเฟรช</button>' +
+        (canCreate ? ' <button type="button" class="primary" id="newCaseBtn">+ เปิด Case ใหม่</button>' : '') +
+      '</div>' +
+      '<div class="card"><div class="card-body">' +
+        '<div class="filters">' +
+          '<div class="field"><label for="fScope">ขอบเขต</label>' +
+            '<select id="fScope">' +
+              '<option value="mine">เฉพาะงานของฉัน</option>' +
+              '<option value="all">ทุกงานที่ดูได้</option>' +
+            '</select></div>' +
+          '<div class="field"><label for="fStatus">สถานะ</label><select id="fStatus">' +
+            '<option value="">ทั้งหมด</option>' + statusOptions() + '</select></div>' +
+          '<div class="field"><label for="fBudget">ประเภทงบ</label><select id="fBudget">' +
+            '<option value="">ทั้งหมด</option>' + App.optionsFor('BUDGET_TYPE', '', null, false) + '</select></div>' +
+          '<div class="field" style="min-width:155px"><label for="fFrom">วันที่รับเรื่อง ตั้งแต่</label>' +
+            '<div class="fp-wrap has-clear" id="fFromFpWrap">' +
+              '<input type="text" id="fFrom" data-input placeholder="dd/mm/yyyy">' +
+              '<div class="fp-actions">' +
+                '<span class="fp-icon" title="ล้างวันที่" data-clear>' + CLEAR_ICON_SVG + '</span>' +
+                '<span class="fp-icon" title="เปิดปฏิทิน" data-toggle>' + CALENDAR_ICON_SVG + '</span>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="field" style="min-width:155px"><label for="fTo">ถึง</label>' +
+            '<div class="fp-wrap has-clear" id="fToFpWrap">' +
+              '<input type="text" id="fTo" data-input placeholder="dd/mm/yyyy">' +
+              '<div class="fp-actions">' +
+                '<span class="fp-icon" title="ล้างวันที่" data-clear>' + CLEAR_ICON_SVG + '</span>' +
+                '<span class="fp-icon" title="เปิดปฏิทิน" data-toggle>' + CALENDAR_ICON_SVG + '</span>' +
+              '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="field" style="min-width:220px"><label for="fQ">ค้นหา</label>' +
+            '<input type="search" id="fQ" placeholder="รหัสงาน / รายละเอียด / ผู้ขอ"></div>' +
+          '<button type="button" id="resetBtn">ล้างตัวกรอง</button>' +
+        '</div>' +
+      '</div></div>' +
+      '<div class="card"><div class="card-body tight" id="caseList"></div></div>';
+  }
+
+  function statusOptions() {
+    return App.state.statuses.map(function (s) {
+      return '<option value="' + App.esc(s.code) + '">' + App.esc(s.label) + '</option>';
+    }).join('');
+  }
+
+  function syncFiltersFromDom(host) {
+    filters.scope = host.querySelector('#fScope').value;
+    filters.status = host.querySelector('#fStatus').value;
+    filters.budgetType = host.querySelector('#fBudget').value;
+    var fromWrap = host.querySelector('#fFromFpWrap');
+    var toWrap = host.querySelector('#fToFpWrap');
+    filters.from = parseDisplayDateOnly(host.querySelector('#fFrom').value, fromWrap ? fromWrap._fp : null);
+    filters.to = parseDisplayDateOnly(host.querySelector('#fTo').value, toWrap ? toWrap._fp : null);
+    filters.q = host.querySelector('#fQ').value;
+  }
+
+  function bindFilters(host) {
+    host.querySelector('#fScope').value = filters.scope;
+    host.querySelector('#fStatus').value = filters.status;
+    host.querySelector('#fBudget').value = filters.budgetType;
+    host.querySelector('#fFrom').value = toDisplayDate(filters.from);
+    host.querySelector('#fTo').value = toDisplayDate(filters.to);
+    host.querySelector('#fQ').value = filters.q;
+
+    wireFilterDatePickers(host);
+
+    host.querySelector('#fScope').onchange = function () {
+      syncFiltersFromDom(host);
+      load(host, false);
+    };
+
+    ['#fStatus', '#fBudget', '#fFrom', '#fTo'].forEach(function (sel) {
+      host.querySelector(sel).onchange = function () {
+        syncFiltersFromDom(host);
+        applyLocalFilter(host);
+      };
+    });
+
+    host.querySelector('#fQ').addEventListener('input', function () {
+      syncFiltersFromDom(host);
+      applyLocalFilter(host);
+    });
+
+    host.querySelector('#refreshCasesBtn').onclick = function () {
+      delete scopeCache[filters.scope];
+      load(host, true);
+    };
+
+    host.querySelector('#resetBtn').onclick = function () {
+      filters = { scope: filters.scope, status: '', budgetType: '', from: '', to: '', q: '' };
+      host.querySelector('#fStatus').value = '';
+      host.querySelector('#fBudget').value = '';
+      var fromWrap = host.querySelector('#fFromFpWrap');
+      var toWrap = host.querySelector('#fToFpWrap');
+      if (fromWrap && fromWrap._fp) fromWrap._fp.clear(); else host.querySelector('#fFrom').value = '';
+      if (toWrap && toWrap._fp) toWrap._fp.clear(); else host.querySelector('#fTo').value = '';
+      host.querySelector('#fQ').value = '';
+      applyLocalFilter(host);
+    };
+  }
+
+  function load(host, forceReload) {
+    var scope = filters.scope;
+    if (!forceReload && scopeCache[scope]) {
+      applyLocalFilter(host);
+      return;
+    }
+
+    var list = host.querySelector('#caseList');
+    list.innerHTML = '<div class="loading"><span class="spinner"></span> กำลังโหลดรายการงาน…</div>';
+
+    var baseQuery = { scope: scope, status: '', budgetType: '', from: '', to: '', q: '' };
+    App.api('api_listCases', baseQuery).then(function (data) {
+      scopeCache[scope] = data;
+      if (filters.scope === scope) {
+        applyLocalFilter(host);
+      }
+
+      if (App.preloadVendors) App.preloadVendors();
+
+      if (scope === 'mine' && !scopeCache.all && !preloadAllInFlight) {
+        setTimeout(function () {
+          if (scopeCache.all || preloadAllInFlight) return;
+          preloadAllInFlight = true;
+          google.script.run
+            .withSuccessHandler(function (res) {
+              preloadAllInFlight = false;
+              if (res && res.ok && res.data) {
+                scopeCache.all = res.data;
+                if (filters.scope === 'all') {
+                  applyLocalFilter(host);
+                }
+              }
+            })
+            .withFailureHandler(function () {
+              preloadAllInFlight = false;
+            })
+            .api_listCases({ scope: 'all', status: '', budgetType: '', from: '', to: '', q: '' });
+        }, 1500);
+      }
+    }).catch(function (error) {
+      list.innerHTML = '<div class="alert error">' + App.esc(error.message) + '</div>';
+    });
+  }
+
+  function applyLocalFilter(host) {
+    var cached = scopeCache[filters.scope];
+    if (!cached) {
+      load(host, false);
+      return;
+    }
+
+    var q = (filters.q || '').trim().toLowerCase();
+    var filtered = (cached.cases || []).filter(function (c) {
+      if (filters.status && c.Status !== filters.status) return false;
+      if (filters.budgetType && c.Budget_Type !== filters.budgetType) return false;
+
+      if (filters.from || filters.to) {
+        var reqDate = App.toInputDate(c.Request_Date);
+        if (filters.from && (!reqDate || reqDate < filters.from)) return false;
+        if (filters.to && (!reqDate || reqDate > filters.to)) return false;
+      }
+
+      if (q) {
+        var hay = [
+          c.Case_ID,
+          c.Request_Ref,
+          c.Requester_Name,
+          c.Description,
+          c.PR_No,
+          c.Buyer_Owner
+        ].join(' ').toLowerCase();
+        if (hay.indexOf(q) === -1) return false;
+      }
+
+      return true;
+    });
+
+    var viewData = {
+      cases: filtered,
+      total: cached.total,
+      truncated: cached.truncated
+    };
+
+    var list = host.querySelector('#caseList');
+    if (!list) return;
+    list.innerHTML = table(viewData);
+
+    list.querySelectorAll('[data-case]').forEach(function (el) {
+      var hoverTimer = null;
+      el.onmouseenter = function () {
+        var cid = el.dataset.case;
+        hoverTimer = setTimeout(function () {
+          if (App.prefetchCase) App.prefetchCase(cid);
+        }, 250);
+      };
+      el.onmouseleave = function () {
+        if (hoverTimer) clearTimeout(hoverTimer);
+      };
+      el.onclick = function () {
+        if (hoverTimer) clearTimeout(hoverTimer);
+        window.__LAST_LIST_VIEW__ = 'cases';
+        App.go('case/' + encodeURIComponent(el.dataset.case));
+      };
+    });
+  }
+
+  function table(data) {
+    if (!data.cases.length) {
+      return '<div class="empty">ยังไม่มีงานที่ตรงกับเงื่อนไข</div>';
+    }
+    var rows = data.cases.map(function (c) {
+      var overdue = c.nextAction && c.nextAction.overdue;
+      return '<tr class="' + (overdue ? 'overdue' : '') + '">' +
+        '<td class="nowrap"><button type="button" class="link-btn" data-case="' + App.esc(c.Case_ID) + '">' +
+          App.esc(c.Case_ID) + '</button></td>' +
+        '<td>' + App.esc(c.Request_Ref) +
+          '<div class="faint">' + App.esc(c.Requester_Name) + '</div></td>' +
+        '<td class="nowrap">' + App.esc(App.labelOf('BUDGET_TYPE', c.Budget_Type)) +
+          '<div class="faint">' + App.esc(budgetDetail(c)) + '</div></td>' +
+        '<td class="nowrap"><span class="badge ' + App.statusBadgeClass(c.Status) + '">' +
+          App.esc(App.statusLabel(c.Status)) + '</span></td>' +
+        '<td class="nowrap">' + prCell(c) + '</td>' +
+        '<td>' + nextActionCell(c.nextAction) + '</td>' +
+        '<td class="nowrap">' + App.esc(App.fmtDate(c.Request_Date)) + '</td>' +
+        '</tr>';
+    }).join('');
+
+    var note = data.truncated
+      ? '<div class="alert info">แสดง ' + data.cases.length + ' รายการแรกจากทั้งหมด ' + data.total +
+        ' รายการ กรุณาใช้ตัวกรองเพื่อให้ผลลัพธ์แคบลง</div>'
+      : '';
+
+    return note + '<div class="table-wrap"><table><thead><tr>' +
+      '<th>รหัสงาน</th><th>หัวข้อ / ผู้ขอ</th><th>ประเภทงบ</th><th>สถานะ</th>' +
+      '<th>เลข PR / บริษัท</th><th>สิ่งที่ต้องทำต่อ</th><th>วันที่รับเรื่อง</th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  /** On OTHER the department's own words stand in for the sub type. */
+  function budgetDetail(c) {
+    return c.Budget_Type === OTHER_BUDGET_TYPE
+      ? (c.Budget_Type_Other || '')
+      : App.labelOf('SUB_TYPE', c.Sub_Type);
+  }
+
+  function prCell(c) {
+    if (c.PR_No) {
+      return '<span class="badge ok">' + App.esc(c.PR_No) + '</span>' +
+        '<div class="faint">' + App.esc(App.labelOf('COMPANY', c.Company_Code)) + '</div>';
+    }
+    var ready = c.readiness;
+    if (!ready || ready.blockers.length === 0) return '<span class="faint">—</span>';
+    return '<span class="badge warn" title="' + App.esc(ready.blockers.join(' · ')) + '">ยังไม่มีเลข PR</span>';
+  }
+
+  function nextActionCell(next) {
+    if (!next) return '<span class="faint">—</span>';
+    var when = next.date ? App.fmtDate(next.date) : 'ไม่ระบุวันที่';
+    return App.esc(next.text) + '<div class="faint">' +
+      (next.overdue ? '<span class="badge bad">เลยกำหนด</span> ' : '') + App.esc(when) + '</div>';
+  }
+
+  /* ------------------------------------------------- Excel Helper Functions */
+
+  var EXCEL_COLUMNS = [
+    // โซนที่ 1: ข้อมูลเปิด Case (A-M)
+    { key: 'Request_Date', label: 'วันที่รับเรื่อง* (YYYY-MM-DD)', zone: 'case', req: true },
+    { key: 'Request_Ref', label: 'เอกสารอ้างอิง* (หัวข้ออีเมล / เลข memo)', zone: 'case', req: true },
+    { key: 'Requester_Name', label: 'ชื่อผู้ขอ*', zone: 'case', req: true },
+    { key: 'Requester_Email', label: 'อีเมลผู้ขอ', zone: 'case', req: false },
+    { key: 'Department_Code', label: 'รหัสหน่วยงาน*', zone: 'case', req: true },
+    { key: 'Method', label: 'วิธีจัดซื้อ*', zone: 'case', req: true },
+    { key: 'Budget_Type', label: 'ประเภทงบ*', zone: 'case', req: true },
+    { key: 'Sub_Type', label: 'ประเภทย่อย', zone: 'case', req: false },
+    { key: 'Budget_Type_Other', label: 'ระบุประเภทงบ (กรณี OTHER)', zone: 'case', req: false },
+    { key: 'Description', label: 'รายละเอียดงาน*', zone: 'case', req: true },
+    { key: 'Required_Date', label: 'วันที่ต้องการ (YYYY-MM-DD)', zone: 'case', req: false },
+    { key: 'Intake_Complete', label: 'ข้อมูลครบถ้วน (TRUE/FALSE)', zone: 'case', req: false },
+    { key: 'Intake_Note', label: 'สิ่งที่ยังขาด', zone: 'case', req: false },
+    // โซนที่ 2: ข้อมูลกิจกรรมแรก — Activity (N-U)
+    { key: 'Activity_Date', label: 'วันที่ทำกิจกรรม (YYYY-MM-DD)', zone: 'act', req: false },
+    { key: 'Activity_Type', label: 'ประเภทกิจกรรม', zone: 'act', req: true },
+    { key: 'Channel', label: 'ช่องทาง', zone: 'act', req: false },
+    { key: 'Vendor_Query', label: 'ผู้ขาย (ชื่อบริษัท หรือ เลขผู้เสียภาษี)', zone: 'act', req: true },
+    { key: 'Activity_Detail', label: 'รายละเอียดกิจกรรม', zone: 'act', req: true },
+    { key: 'Next_Action', label: 'สิ่งที่ต้องทำต่อ', zone: 'act', req: false },
+    { key: 'Next_Action_Date', label: 'ภายในวันที่ (YYYY-MM-DD)', zone: 'act', req: false },
+    { key: 'Attachment_Url', label: 'ลิงก์ไฟล์แนบ', zone: 'act', req: false }
+  ];
+
+  // โหลด ExcelJS อัตโนมัติหากยังไม่มีในหน้าเว็บ (ใช้สำหรับสร้าง Dropdown ในไฟล์ .xlsx)
+  function ensureExcelJS(callback) {
+    if (typeof ExcelJS !== 'undefined') {
+      callback();
+      return;
+    }
+    var existing = document.querySelector('script[data-exceljs]');
+    if (existing) {
+      existing.addEventListener('load', callback);
+      return;
+    }
+    App.toast('กำลังเตรียมตัวสร้าง Dropdown ใน Excel…', 'info');
+    var s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js';
+    s.setAttribute('data-exceljs', '1');
+    s.onload = callback;
+    s.onerror = function () {
+      App.toast('โหลดโมดูล ExcelJS ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่', 'bad');
+    };
+    document.head.appendChild(s);
+  }
+
+  function downloadExcelTemplate() {
+    ensureExcelJS(function () {
+      if (typeof App.preloadVendors === 'function') {
+        App.preloadVendors().then(function () {
+          buildAndDownloadExcelWithDropdowns();
+        });
+      } else {
+        buildAndDownloadExcelWithDropdowns();
+      }
+    });
+  }
+
+  function buildAndDownloadExcelWithDropdowns() {
+    var lists = App.state.lists || {};
+    var depts = lists.DEPARTMENT || [];
+    var methods = lists.METHOD || [];
+    var budgets = lists.BUDGET_TYPE || [];
+    var subs = lists.SUB_TYPE || [];
+    var actTypes = lists.ACTIVITY_TYPE || [];
+    var channels = lists.CHANNEL || [];
+    var vendors = App.state._vendorListCache || [];
+
+    var todayStr = new Date().toISOString().slice(0, 10);
+    var wb = new ExcelJS.Workbook();
+
+    // ---------------------------------------------------------
+    // ชีตที่ 1: ฟอร์มเปิดCaseใหม่ (คอลัมน์ A-U)
+    // ---------------------------------------------------------
+    var wsForm = wb.addWorksheet('ฟอร์มเปิดCaseใหม่', {
+      views: [{ state: 'frozen', ySplit: 1 }]
+    });
+
+    var headerRow = EXCEL_COLUMNS.map(function (c) { return c.label; });
+    wsForm.addRow(headerRow);
+    wsForm.getRow(1).height = 38;
+
+    var colWidths = [
+      24, 34, 22, 28, 18, 16, 16, 26, 24, 44, 24, 22, 34,
+      28, 26, 14, 34, 46, 28, 22, 32
+    ];
+    colWidths.forEach(function (w, idx) {
+      wsForm.getColumn(idx + 1).width = w;
+    });
+
+    var thinBorder = {
+      top: { style: 'thin', color: { argb: 'FFD9D9D9' } },
+      bottom: { style: 'thin', color: { argb: 'FFD9D9D9' } },
+      left: { style: 'thin', color: { argb: 'FFD9D9D9' } },
+      right: { style: 'thin', color: { argb: 'FFD9D9D9' } }
+    };
+
+    for (var c = 0; c < EXCEL_COLUMNS.length; c++) {
+      var colDef = EXCEL_COLUMNS[c];
+      var cell = wsForm.getRow(1).getCell(c + 1);
+      var bgHex = colDef.zone === 'case'
+        ? (colDef.req ? 'FF1F4E78' : 'FF5B7FA6')
+        : (colDef.req ? 'FF2E6B4E' : 'FF52856D');
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgHex } };
+      cell.font = { name: 'Sarabun', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.alignment = { horizontal: 'center', vertical: 'center', wrapText: true };
+      cell.border = thinBorder;
+    }
+
+    // ---------------------------------------------------------
+    // ชีตที่ 2: คู่มือรหัสตัวเลือก (แสดงตารางให้คนดู)
+    // ---------------------------------------------------------
+    var wsRef = wb.addWorksheet('คู่มือรหัสตัวเลือก', {
+      views: [{ state: 'frozen', ySplit: 1 }]
+    });
+    wsRef.addRow(['หมวดหมู่', 'รหัส (Code)', 'ชื่อเรียก (Label)', 'อยู่ภายใต้หมวดงบ (Parent)']);
+    wsRef.getRow(1).height = 30;
+    [34, 24, 36, 24].forEach(function (w, idx) { wsRef.getColumn(idx + 1).width = w; });
+
+    var refEntries = [];
+    depts.forEach(function (d) { refEntries.push(['รหัสหน่วยงาน (Department_Code)', d.code, d.label, '']); });
+    methods.forEach(function (m) { refEntries.push(['วิธีจัดซื้อ (Method)', m.code, m.label, '']); });
+    budgets.forEach(function (b) { refEntries.push(['ประเภทงบ (Budget_Type)', b.code, b.label, '']); });
+    subs.forEach(function (s) { refEntries.push(['ประเภทย่อย (Sub_Type)', s.code, s.label, s.parent || '']); });
+    actTypes.forEach(function (a) { refEntries.push(['ประเภทกิจกรรม (Activity_Type)', a.code, a.label, '']); });
+    channels.forEach(function (ch) { refEntries.push(['ช่องทาง (Channel)', ch.code, ch.label, '']); });
+
+    refEntries.forEach(function (rowArr) { wsRef.addRow(rowArr); });
+
+    for (var rc = 1; rc <= 4; rc++) {
+      var rhCell = wsRef.getRow(1).getCell(rc);
+      rhCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E78' } };
+      rhCell.font = { name: 'Sarabun', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+      rhCell.alignment = { horizontal: 'center', vertical: 'center' };
+      rhCell.border = thinBorder;
+    }
+    for (var rr = 2; rr <= refEntries.length + 1; rr++) {
+      var isEven = rr % 2 === 0;
+      for (var cc = 1; cc <= 4; cc++) {
+        var rCell = wsRef.getRow(rr).getCell(cc);
+        rCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: isEven ? 'FFF8FAFC' : 'FFFFFFFF' } };
+        rCell.font = { name: 'Sarabun', size: 11, bold: cc === 2, color: { argb: cc === 2 ? 'FF1F4E78' : 'FF000000' } };
+        rCell.alignment = { horizontal: cc === 2 || cc === 4 ? 'center' : 'left', vertical: 'center' };
+        rCell.border = thinBorder;
+      }
+    }
+
+    // ---------------------------------------------------------
+    // ชีตที่ 3 (ซ่อนไว้): _DropdownData สำหรับผูกสูตร Dropdown และ Named Ranges
+    // ---------------------------------------------------------
+    var wsLists = wb.addWorksheet('_DropdownData', { state: 'hidden' });
+
+    function writeListColumn(colIdx, headerName, codeArray) {
+      wsLists.getCell(1, colIdx).value = headerName;
+      codeArray.forEach(function (val, i) {
+        wsLists.getCell(i + 2, colIdx).value = val;
+      });
+      var colLetter = wsLists.getColumn(colIdx).letter;
+      var endRow = Math.max(2, codeArray.length + 1);
+      return '_DropdownData!$' + colLetter + '$2:$' + colLetter + '$' + endRow;
+    }
+
+    var deptCodes = depts.map(function (x) { return x.code; });
+    var methodCodes = methods.map(function (x) { return x.code; });
+    var budgetCodes = budgets.map(function (x) { return x.code; });
+    var actTypeLabels = actTypes.map(function (x) { return x.label || x.code; });
+    var channelCodes = channels.map(function (x) { return x.code; });
+    var vendorNames = vendors.map(function (v) { return String(v.label || '').trim(); }).filter(Boolean);
+
+    var deptFormula = deptCodes.length ? writeListColumn(1, 'DEPARTMENT', deptCodes) : null;
+    var methodFormula = methodCodes.length ? writeListColumn(2, 'METHOD', methodCodes) : null;
+    var budgetFormula = budgetCodes.length ? writeListColumn(3, 'BUDGET_TYPE', budgetCodes) : null;
+    var actTypeFormula = actTypeLabels.length ? writeListColumn(4, 'ACTIVITY_TYPE', actTypeLabels) : null;
+    var channelFormula = channelCodes.length ? writeListColumn(5, 'CHANNEL', channelCodes) : null;
+    var vendorFormula = vendorNames.length ? writeListColumn(6, 'VENDORS', vendorNames) : null;
+
+    var nextCol = 7;
+    var hasSubRanges = false;
+    budgetCodes.forEach(function (bCode) {
+      var subCodesForBudget = subs
+        .filter(function (s) { return !s.parent || s.parent === bCode; })
+        .map(function (s) { return s.code; });
+      if (subCodesForBudget.length > 0) {
+        var rangeRef = writeListColumn(nextCol, bCode, subCodesForBudget);
+        var safeRangeName = String(bCode).replace(/[^A-Za-z0-9_]/g, '_');
+        wb.definedNames.add(rangeRef, safeRangeName);
+        hasSubRanges = true;
+        nextCol++;
+      }
+    });
+
+    // ---------------------------------------------------------
+    // ใส่ Data Validation (Dropdown) ให้แถวที่ 2 ถึง 200
+    // ---------------------------------------------------------
+    var MAX_TEMPLATE_ROWS = 200;
+    for (var r = 2; r <= MAX_TEMPLATE_ROWS; r++) {
+      var rowObj = wsForm.getRow(r);
+      rowObj.font = { name: 'Sarabun', size: 11 };
+
+      if (deptFormula) {
+        rowObj.getCell(5).dataValidation = {
+          type: 'list', allowBlank: true, formulae: [deptFormula],
+          showErrorMessage: true, errorTitle: 'รหัสหน่วยงานไม่ถูกต้อง',
+          error: 'กรุณาเลือกหน่วยงานจากรายการใน Dropdown'
+        };
+      }
+      if (methodFormula) {
+        rowObj.getCell(6).dataValidation = {
+          type: 'list', allowBlank: true, formulae: [methodFormula],
+          showErrorMessage: true, errorTitle: 'วิธีจัดซื้อไม่ถูกต้อง',
+          error: 'กรุณาเลือกวิธีจัดซื้อจากรายการใน Dropdown'
+        };
+      }
+      if (budgetFormula) {
+        rowObj.getCell(7).dataValidation = {
+          type: 'list', allowBlank: true, formulae: [budgetFormula],
+          showErrorMessage: true, errorTitle: 'ประเภทงบไม่ถูกต้อง',
+          error: 'กรุณาเลือกประเภทงบจากรายการใน Dropdown'
+        };
+      }
+      if (hasSubRanges) {
+        rowObj.getCell(8).dataValidation = {
+          type: 'list', allowBlank: true, formulae: ['=INDIRECT($G' + r + ')'],
+          showErrorMessage: false
+        };
+      }
+      rowObj.getCell(12).dataValidation = {
+        type: 'list', allowBlank: true, formulae: ['"TRUE,FALSE"'],
+        showErrorMessage: true, errorTitle: 'ค่าไม่ถูกต้อง',
+        error: 'กรุณาเลือก TRUE หรือ FALSE'
+      };
+      if (actTypeFormula) {
+        rowObj.getCell(15).dataValidation = {
+          type: 'list', allowBlank: true, formulae: [actTypeFormula],
+          showErrorMessage: true, errorTitle: 'ประเภทกิจกรรมไม่ถูกต้อง',
+          error: 'กรุณาเลือกประเภทกิจกรรมจากรายการใน Dropdown'
+        };
+      }
+      if (channelFormula) {
+        rowObj.getCell(16).dataValidation = {
+          type: 'list', allowBlank: true, formulae: [channelFormula],
+          showErrorMessage: true, errorTitle: 'ช่องทางไม่ถูกต้อง',
+          error: 'กรุณาเลือกช่องทางจากรายการใน Dropdown'
+        };
+      }
+      if (vendorFormula) {
+        rowObj.getCell(17).dataValidation = {
+          type: 'list', allowBlank: true, formulae: [vendorFormula],
+          showErrorMessage: false
+        };
+      }
+    }
+
+    wb.xlsx.writeBuffer().then(function (buffer) {
+      var blob = new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'Template_Import_Cases_and_Activities_' + todayStr + '.xlsx';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      App.toast('ดาวน์โหลดไฟล์ฟอร์ม Excel (พร้อม Dropdown) แล้ว', 'ok');
+    }).catch(function (err) {
+      App.toast('สร้างไฟล์ Excel ไม่สำเร็จ: ' + err.message, 'bad');
+    });
+  }
+
+  function resolveListCode(listName, rawVal, parentCode) {
+    var val = String(rawVal || '').trim();
+    if (!val) return '';
+    var items = (App.state.lists && App.state.lists[listName]) || [];
+    var lower = val.toLowerCase();
+
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (parentCode && it.parent && it.parent !== parentCode) continue;
+      if (String(it.code).toLowerCase() === lower || String(it.label).toLowerCase() === lower) {
+        return it.code;
+      }
+    }
+    return val;
+  }
+
+  function resolveVendorFromCache(rawQuery) {
+    var q = String(rawQuery || '').trim();
+    if (!q) return { id: '', name: '' };
+    var vendors = App.state._vendorListCache || [];
+    var lower = q.toLowerCase();
+    var digitsOnly = q.replace(/\D/g, '');
+
+    for (var i = 0; i < vendors.length; i++) {
+      var v = vendors[i];
+      if (String(v.id || '').toLowerCase() === lower) {
+        return { id: v.id, name: v.label };
+      }
+      if (String(v.label || '').trim().toLowerCase() === lower) {
+        return { id: v.id, name: v.label };
+      }
+      if (digitsOnly && String(v.hint || '').replace(/\D/g, '') === digitsOnly) {
+        return { id: v.id, name: v.label };
+      }
+    }
+    for (var j = 0; j < vendors.length; j++) {
+      var v2 = vendors[j];
+      if (String(v2.label || '').toLowerCase().indexOf(lower) !== -1) {
+        return { id: v2.id, name: v2.label };
+      }
+    }
+    return { id: '', name: '' };
+  }
+
+  function normalizeExcelDate(val) {
+    if (val === null || val === undefined || val === '') return '';
+    if (val instanceof Date && !isNaN(val.getTime())) {
+      return val.toISOString().slice(0, 10);
+    }
+    if (typeof val === 'number' && val > 20000 && val < 90000) {
+      var utcDays = Math.floor(val - 25569);
+      var d = new Date(utcDays * 86400 * 1000);
+      if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+    }
+    var s = String(val).trim();
+    var m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+    if (m) {
+      var year = Number(m[3]);
+      if (year > 2400) year -= 543;
+      return year + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+    }
+    return s;
+  }
+
+  function normalizeExcelDateTime(val) {
+    if (val === null || val === undefined || val === '') return '';
+    if (val instanceof Date && !isNaN(val.getTime())) {
+      var pad = function (n) { return ('0' + n).slice(-2); };
+      return val.getFullYear() + '-' + pad(val.getMonth() + 1) + '-' + pad(val.getDate()) +
+        ' ' + pad(val.getHours()) + ':' + pad(val.getMinutes());
+    }
+    if (typeof val === 'number' && val > 20000 && val < 90000) {
+      var ms = Math.round((val - 25569) * 86400 * 1000);
+      var d = new Date(ms);
+      if (!isNaN(d.getTime())) {
+        return d.toISOString().slice(0, 16).replace('T', ' ');
+      }
+    }
+    var s = String(val).trim();
+    var m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:\s+(\d{1,2}:\d{2}))?$/);
+    if (m) {
+      var year = Number(m[3]);
+      if (year > 2400) year -= 543;
+      var datePart = year + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+      return m[4] ? (datePart + ' ' + ('0' + m[4]).slice(-5)) : datePart;
+    }
+    return s;
+  }
+
+  function normalizeExcelBool(val) {
+    if (typeof val === 'boolean') return val;
+    var s = String(val || '').trim().toUpperCase();
+    return s === 'TRUE' || s === '1' || s === 'YES' || s === 'Y' || s === 'ครบ' || s === 'ใช่';
+  }
+
+  function parseAndValidateExcelRows(rawRows) {
+    var lists = App.state.lists || {};
+    var validDepts = (lists.DEPARTMENT || []).map(function (x) { return x.code; });
+    var validMethods = (lists.METHOD || []).map(function (x) { return x.code; });
+    var validBudgets = (lists.BUDGET_TYPE || []).map(function (x) { return x.code; });
+    var allSubs = lists.SUB_TYPE || [];
+    var validActTypes = (lists.ACTIVITY_TYPE || []).map(function (x) { return x.code; });
+    var validChannels = (lists.CHANNEL || []).map(function (x) { return x.code; });
+    var vendorsLoaded = Array.isArray(App.state._vendorListCache) && App.state._vendorListCache.length > 0;
+
+    var results = [];
+    rawRows.forEach(function (r, idx) {
+      var excelRowNum = idx + 2;
+      var getCol = function (colIdx) {
+        var colDef = EXCEL_COLUMNS[colIdx];
+        if (!colDef) return '';
+        if (r[colDef.key] !== undefined) return r[colDef.key];
+        if (r[colDef.label] !== undefined) return r[colDef.label];
+        var keys = Object.keys(r);
+        return keys[colIdx] !== undefined ? r[keys[colIdx]] : '';
+      };
+
+      // โซน Case (A-M)
+      var reqDate = normalizeExcelDate(getCol(0));
+      var reqRef = String(getCol(1) || '').trim();
+      var reqName = String(getCol(2) || '').trim();
+      var reqEmail = String(getCol(3) || '').trim();
+      var dept = resolveListCode('DEPARTMENT', getCol(4));
+      var method = resolveListCode('METHOD', getCol(5) || 'NORMAL');
+      var budget = resolveListCode('BUDGET_TYPE', getCol(6));
+      var subType = resolveListCode('SUB_TYPE', getCol(7), budget);
+      var budgetOther = String(getCol(8) || '').trim();
+      var desc = String(getCol(9) || '').trim();
+      var dueDate = normalizeExcelDate(getCol(10));
+      var intakeComplete = normalizeExcelBool(getCol(11));
+      var intakeNote = String(getCol(12) || '').trim();
+
+      // โซน Activity แรก (N-U)
+      var actDate = normalizeExcelDateTime(getCol(13));
+      var actType = resolveListCode('ACTIVITY_TYPE', getCol(14));
+      var channel = resolveListCode('CHANNEL', getCol(15));
+      var vendorQuery = String(getCol(16) || '').trim();
+      var actDetail = String(getCol(17) || '').trim();
+      var nextAction = String(getCol(18) || '').trim();
+      var nextActionDate = normalizeExcelDate(getCol(19));
+      var attachmentUrl = String(getCol(20) || '').trim();
+
+      var hasActivity = !!(actDate || actType || channel || vendorQuery || actDetail || nextAction || nextActionDate || attachmentUrl);
+
+      if (!reqDate && !reqRef && !reqName && !desc && !hasActivity) return;
+
+      var errors = [];
+      if (!reqDate || !/^\d{4}-\d{2}-\d{2}$/.test(reqDate)) errors.push('วันที่รับเรื่องไม่ถูกต้อง');
+      if (!reqRef) errors.push('ขาดเอกสารอ้างอิง');
+      if (!reqName) errors.push('ขาดชื่อผู้ขอ');
+      if (!dept || validDepts.indexOf(dept) === -1) errors.push('รหัสหน่วยงานไม่ถูกต้อง (' + dept + ')');
+      if (!method || validMethods.indexOf(method) === -1) errors.push('วิธีจัดซื้อไม่ถูกต้อง (' + method + ')');
+      if (!budget || validBudgets.indexOf(budget) === -1) errors.push('ประเภทงบไม่ถูกต้อง (' + budget + ')');
+
+      if (budget === OTHER_BUDGET_TYPE) {
+        if (!budgetOther) errors.push('ต้องระบุประเภทงบ (OTHER)');
+        subType = '';
+      } else if (budget && validBudgets.indexOf(budget) !== -1) {
+        var validSubForBudget = allSubs.filter(function (s) {
+          return (!s.parent || s.parent === budget) && s.code === subType;
+        });
+        if (!subType || validSubForBudget.length === 0) {
+          errors.push('ประเภทย่อยไม่ตรงกับประเภทงบ');
+        }
+        budgetOther = '';
+      }
+
+      if (!desc) errors.push('ขาดรายละเอียดงาน');
+      if (dueDate && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) errors.push('วันที่ต้องการไม่ถูกต้อง');
+
+      // ตรวจสอบโซน Activity หากมีการกรอกข้อมูลกิจกรรม
+      var resolvedVendor = { id: '', name: '' };
+      if (hasActivity) {
+        if (!actType || (validActTypes.length > 0 && validActTypes.indexOf(actType) === -1)) {
+          errors.push('ประเภทกิจกรรมไม่ถูกต้อง (' + actType + ')');
+        }
+        if (channel && validChannels.length > 0 && validChannels.indexOf(channel) === -1) {
+          errors.push('ช่องทางไม่ถูกต้อง (' + channel + ')');
+        }
+        if (!vendorQuery) {
+          errors.push('ขาดชื่อ/เลขผู้เสียภาษีผู้ขาย');
+        } else if (vendorsLoaded) {
+          resolvedVendor = resolveVendorFromCache(vendorQuery);
+          if (!resolvedVendor.id) {
+            errors.push('ไม่พบผู้ขาย "' + vendorQuery + '" ในระบบ');
+          }
+        }
+        if (!actDetail) {
+          errors.push('ขาดรายละเอียดกิจกรรม');
+        }
+        if (nextActionDate && !/^\d{4}-\d{2}-\d{2}$/.test(nextActionDate)) {
+          errors.push('ภายในวันที่ไม่ถูกต้อง');
+        }
+      }
+
+      var activityObj = hasActivity ? {
+        Activity_Date: actDate,
+        Activity_Type: actType,
+        Channel: channel,
+        Vendor_ID: resolvedVendor.id,
+        Vendor_Query: vendorQuery,
+        Vendor_Name: resolvedVendor.name || vendorQuery,
+        Detail: actDetail,
+        Next_Action: nextAction,
+        Next_Action_Date: nextActionDate,
+        Attachment_Url: attachmentUrl
+      } : null;
+
+      results.push({
+        _excelRow: excelRowNum,
+        _errors: errors,
+        _hasActivity: hasActivity,
+        payload: {
+          _excelRow: excelRowNum,
+          Request_Date: reqDate,
+          Request_Ref: reqRef,
+          Requester_Name: reqName,
+          Requester_Email: reqEmail,
+          Department_Code: dept,
+          Method: method,
+          Budget_Type: budget,
+          Sub_Type: subType,
+          Budget_Type_Other: budgetOther,
+          Description: desc,
+          Required_Date: dueDate,
+          Intake_Complete: intakeComplete,
+          Intake_Note: intakeNote,
+          initialActivity: activityObj
+        }
+      });
+    });
+
+    return results;
+  }
+
+  /* ------------------------------------------------ Unified New Case Dialog */
+
+  function openNewCaseDialog(host) {
+    var store = App.draft('newCase', '');
+    var submitting = false;
+    var activeMode = 'form'; // 'form' | 'excel'
+    var parsedExcelRows = [];
+
+    if (App.preloadVendors) App.preloadVendors();
+
+    var modalBodyHtml =
+      '<div class="tabs" role="tablist" style="margin:-20px -20px 18px -20px;padding:0 20px">' +
+        '<button type="button" role="tab" data-mode="form" aria-selected="true">กรอกฟอร์มปกติ</button>' +
+        '<button type="button" role="tab" data-mode="excel" aria-selected="false">นำเข้าจาก Excel (.xlsx)</button>' +
+      '</div>' +
+      '<div id="paneForm">' +
+        caseFormHtml({}) +
+      '</div>' +
+      '<div id="paneExcel" hidden>' +
+        '<div class="card" style="background:var(--surface-alt);margin-bottom:14px">' +
+          '<div class="card-body" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
+            '<div>' +
+              '<strong>ขั้นตอนที่ 1: ดาวน์โหลดไฟล์ฟอร์ม Excel (.xlsx)</strong>' +
+              '<div class="faint">ดาวน์โหลดไฟล์ต้นแบบเพื่อกรอกข้อมูลเปิด Case และกิจกรรมแรก (ถ้ามี) จากนั้นอัปโหลดกลับเพื่อนำเข้าข้อมูลหลายรายการพร้อมกัน</div>' +
+            '</div>' +
+            '<button type="button" id="dlExcelTplBtn">ดาวน์โหลดฟอร์มเปิด Case</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="field">' +
+          '<label><strong>ขั้นตอนที่ 2: เลือกไฟล์ Excel (.xlsx / .xls) ที่กรอกข้อมูลแล้ว</strong></label>' +
+          '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+            '<input type="file" id="excelFileInput" accept=".xlsx,.xls" hidden>' +
+            '<button type="button" id="pickExcelBtn">เลือกไฟล์ Excel</button>' +
+            '<span id="excelFileName" class="faint" style="word-break:break-all">ยังไม่ได้เลือกไฟล์</span>' +
+          '</div>' +
+        '</div>' +
+        '<div id="excelPreviewHost"></div>' +
+      '</div>';
+
+    var dialog = App.modal({
+      title: 'เปิด Case ใหม่',
+      submitLabel: 'สร้างงาน',
+      wide: true,
+      body: modalBodyHtml,
+      onOpen: function (form) {
+        wireCaseDatePickers(form);
+        wireBudgetType(form);
+        store.watch(form);
+        store.restore(form).then(function (restored) {
+          if (restored) {
+            syncCaseDatePickersFromValues(form);
+            showDraftNotice(form, store, dialog);
+          }
+          dialog.markClean();
+        });
+
+        var submitBtn = form.querySelector('button[type="submit"]');
+        var paneForm = form.querySelector('#paneForm');
+        var paneExcel = form.querySelector('#paneExcel');
+
+        function setFormRequired(enabled) {
+          paneForm.querySelectorAll('[name]').forEach(function (el) {
+            if (enabled) {
+              if (el.dataset.wasReq === '1') el.setAttribute('required', 'required');
+            } else {
+              if (el.hasAttribute('required')) {
+                el.dataset.wasReq = '1';
+                el.removeAttribute('required');
+              }
+            }
+          });
+          if (enabled) wireBudgetType(form);
+        }
+
+        form.querySelectorAll('[data-mode]').forEach(function (tabBtn) {
+          tabBtn.onclick = function () {
+            if (submitting) return;
+            activeMode = tabBtn.dataset.mode;
+            form.querySelectorAll('[data-mode]').forEach(function (b) {
+              b.setAttribute('aria-selected', b.dataset.mode === activeMode ? 'true' : 'false');
+            });
+
+            if (activeMode === 'form') {
+              paneForm.hidden = false;
+              paneExcel.hidden = true;
+              setFormRequired(true);
+              if (submitBtn) {
+                submitBtn.disabled = false;
+                submitBtn.textContent = 'สร้างงาน';
+              }
+            } else {
+              paneForm.hidden = true;
+              paneExcel.hidden = false;
+              setFormRequired(false);
+              var validCount = parsedExcelRows.filter(function (r) { return r._errors.length === 0; }).length;
+              if (submitBtn) {
+                submitBtn.disabled = validCount === 0;
+                submitBtn.textContent = validCount > 0 ? ('นำเข้า ' + validCount + ' รายการ') : 'นำเข้าข้อมูล';
+              }
+            }
+          };
+        });
+
+        form.querySelector('#dlExcelTplBtn').onclick = downloadExcelTemplate;
+
+        form.querySelector('#pickExcelBtn').onclick = function () {
+          form.querySelector('#excelFileInput').click();
+        };
+
+        form.querySelector('#excelFileInput').onchange = function (e) {
+          var file = e.target.files && e.target.files[0];
+          var fileNameEl = form.querySelector('#excelFileName');
+          if (fileNameEl) {
+            fileNameEl.textContent = file ? file.name : 'ยังไม่ได้เลือกไฟล์';
+            fileNameEl.style.color = file ? 'var(--text)' : '';
+            fileNameEl.style.fontWeight = file ? '500' : '';
+          }
+          var previewHost = form.querySelector('#excelPreviewHost');
+          parsedExcelRows = [];
+          if (submitBtn && activeMode === 'excel') {
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'นำเข้าข้อมูล';
+          }
+
+          if (!file) {
+            previewHost.innerHTML = '';
+            return;
+          }
+          if (typeof XLSX === 'undefined') {
+            previewHost.innerHTML = '<div class="alert error">ไม่พบไลบรารีอ่านไฟล์ Excel กรุณารีเฟรชหน้าเว็บ</div>';
+            return;
+          }
+
+          var preloadPromise = typeof App.preloadVendors === 'function' ? App.preloadVendors() : Promise.resolve();
+          preloadPromise.then(function () {
+            var reader = new FileReader();
+            reader.onload = function (ev) {
+              try {
+                var wb = XLSX.read(ev.target.result, { type: 'array', cellDates: true });
+                var firstSheet = wb.Sheets[wb.SheetNames[0]];
+                var jsonRows = XLSX.utils.sheet_to_json(firstSheet, { defval: '' });
+                parsedExcelRows = parseAndValidateExcelRows(jsonRows);
+
+                if (parsedExcelRows.length === 0) {
+                  previewHost.innerHTML = '<div class="alert warn">ไม่พบข้อมูลรายการในชีตแรกของไฟล์นี้</div>';
+                  return;
+                }
+
+                var validRows = parsedExcelRows.filter(function (r) { return r._errors.length === 0; });
+                var validCount = validRows.length;
+                var validWithActCount = validRows.filter(function (r) { return r._hasActivity; }).length;
+                var badCount = parsedExcelRows.length - validCount;
+
+                var summaryHtml =
+                  '<div class="alert ' + (badCount > 0 ? 'warn' : 'info') + '">' +
+                    'พบทั้งหมด <strong>' + parsedExcelRows.length + '</strong> รายการ ' +
+                    '(พร้อมนำเข้า <strong>' + validCount + '</strong> รายการ' +
+                    (validWithActCount > 0 ? ' — มีกิจกรรมแรก <strong>' + validWithActCount + '</strong> รายการ' : '') +
+                    (badCount > 0 ? ', ข้อมูลไม่สมบูรณ์ <strong>' + badCount + '</strong> รายการ — ระบบจะข้ามแถวสีแดง' : '') +
+                    ')' +
+                  '</div>';
+
+                var rowsHtml = parsedExcelRows.map(function (r) {
+                  var p = r.payload;
+                  var act = p.initialActivity;
+                  var isBad = r._errors.length > 0;
+
+                  var actCellHtml = '<span class="faint">— เฉพาะเปิด Case —</span>';
+                  if (act) {
+                    actCellHtml =
+                      '<strong>[' + App.esc(act.Activity_Type) + ']</strong> ' + App.esc(act.Vendor_Name) +
+                      '<div class="faint">' + App.esc(act.Detail) +
+                      (act.Next_Action ? ' <em>(ต่อ: ' + App.esc(act.Next_Action) + ')</em>' : '') + '</div>';
+                  }
+
+                  return '<tr class="' + (isBad ? 'bad-row' : '') + '">' +
+                    '<td class="nowrap">' + r._excelRow + '</td>' +
+                    '<td class="nowrap">' + App.esc(p.Request_Date) + '</td>' +
+                    '<td>' + App.esc(p.Request_Ref) + '<div class="faint">' + App.esc(p.Requester_Name) + '</div></td>' +
+                    '<td class="nowrap">' + App.esc(p.Department_Code) + '<div class="faint">' + App.esc(p.Budget_Type) + '</div></td>' +
+                    '<td>' + App.esc(p.Description) + '</td>' +
+                    '<td>' + actCellHtml + '</td>' +
+                    '<td>' + (isBad
+                      ? '<span class="badge bad">ไม่ผ่าน</span> <span class="faint">' + App.esc(r._errors.join(', ')) + '</span>'
+                      : '<span class="badge ok">พร้อมนำเข้า</span>') + '</td>' +
+                  '</tr>';
+                }).join('');
+
+                previewHost.innerHTML = summaryHtml +
+                  '<div class="table-wrap" style="max-height:280px;overflow-y:auto">' +
+                    '<table><thead><tr>' +
+                      '<th>แถว</th><th>วันที่รับเรื่อง</th><th>อ้างอิง / ผู้ขอ</th><th>หน่วยงาน / งบ</th>' +
+                      '<th>รายละเอียดงาน</th><th>กิจกรรมแรก (Activity)</th><th>สถานะตรวจสอบ</th>' +
+                    '</tr></thead><tbody>' + rowsHtml + '</tbody></table>' +
+                  '</div>';
+
+                if (submitBtn && activeMode === 'excel' && validCount > 0) {
+                  submitBtn.disabled = false;
+                  submitBtn.textContent = 'นำเข้า ' + validCount + ' รายการ';
+                }
+              } catch (err) {
+                previewHost.innerHTML = '<div class="alert error">อ่านไฟล์ Excel ไม่สำเร็จ: ' + App.esc(err.message) + '</div>';
+              }
+            };
+            reader.readAsArrayBuffer(file);
+          });
+        };
+      },
+      onSubmit: function (form, close) {
+        if (submitting) return;
+        var submitBtn = form.querySelector('button[type="submit"]');
+
+        if (activeMode === 'excel') {
+          var validPayloads = parsedExcelRows
+            .filter(function (r) { return r._errors.length === 0; })
+            .map(function (r) { return r.payload; });
+
+          if (validPayloads.length === 0) return;
+          submitting = true;
+
+          var origExcelText = submitBtn ? submitBtn.textContent : 'นำเข้าข้อมูล';
+          if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'กำลังบันทึก ' + validPayloads.length + ' รายการ';
+          }
+
+          App.api('api_createCasesBulk', validPayloads).then(function (res) {
+            var createdList = res.created || [];
+            if (createdList.length > 0) {
+              ['mine', 'all'].forEach(function (sc) {
+                if (scopeCache[sc] && Array.isArray(scopeCache[sc].cases)) {
+                  createdList.forEach(function (rec) {
+                    scopeCache[sc].cases.unshift(Object.assign({}, rec, {
+                      nextAction: rec.nextAction || null,
+                      readiness: rec.readiness || { blockers: ['ยังไม่มีเลข PR'] },
+                      canEdit: rec.canEdit !== undefined ? rec.canEdit : true
+                    }));
+                  });
+                  scopeCache[sc].total = (scopeCache[sc].total || 0) + createdList.length;
+                }
+              });
+              if (host) applyLocalFilter(host);
+            }
+
+            close();
+            var actCreatedCount = Number(res.activitiesCreated || 0);
+            var msg = 'บันทึกเปิด Case สำเร็จ ' + createdList.length + ' รายการ' +
+              (actCreatedCount > 0 ? ' (พร้อมบันทึกกิจกรรม ' + actCreatedCount + ' รายการ)' : '');
+            App.toast(msg, 'ok');
+            if (res.warnings && res.warnings.length) {
+              App.showWarnings(res.warnings);
+            }
+            if (res.errors && res.errors.length) {
+              var errMsgs = res.errors.map(function (e) { return 'แถวที่ ' + e.row + ': ' + e.message; });
+              App.showWarnings(errMsgs);
+            }
+          }).catch(function (err) {
+            submitting = false;
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = origExcelText;
+            }
+            App.showError(err);
+          });
+          return;
+        }
+
+        var payload = readCaseForm(form);
+        if (!payload.Request_Date) {
+          App.toast('กรุณาเลือกวันที่รับเรื่อง', 'bad');
+          if (form.Request_Date) form.Request_Date.focus();
+          return;
+        }
+
+        submitting = true;
+        var origText = submitBtn ? submitBtn.textContent : 'สร้างงาน';
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = 'กำลังสร้างงาน…';
+        }
+
+        try { store.clear(); } catch (e) {}
+
+        App.api('api_createCase', payload).then(function (result) {
+          if (result.caseRecord) {
+            ['mine', 'all'].forEach(function (sc) {
+              if (scopeCache[sc] && Array.isArray(scopeCache[sc].cases)) {
+                var newRow = Object.assign({}, result.caseRecord, {
+                  nextAction: null,
+                  readiness: result.bundle ? result.bundle.rules : null,
+                  canEdit: true
+                });
+                scopeCache[sc].cases.unshift(newRow);
+                scopeCache[sc].total = (scopeCache[sc].total || 0) + 1;
+              }
+            });
+          }
+          if (App.seedCaseBundle && result.bundle) {
+            App.seedCaseBundle(result.bundle);
+          }
+
+          close();
+          App.toast('สร้างงาน ' + result.caseRecord.Case_ID + ' แล้ว', 'ok');
+          App.showWarnings(result.warnings);
+          window.__LAST_LIST_VIEW__ = 'cases';
+          App.go('case/' + encodeURIComponent(result.caseRecord.Case_ID));
+        }).catch(function (err) {
+          submitting = false;
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = origText;
+          }
+          App.showError(err);
+        });
+      }
+    });
+    return dialog;
+  }
+
+  function showDraftNotice(form, store, dialog) {
+    var body = form.querySelector('#paneForm');
+    if (!body) return;
+
+    var bar = document.createElement('div');
+    bar.className = 'alert info';
+    bar.innerHTML = 'กู้ข้อมูลที่กรอกค้างไว้ให้แล้ว ' +
+      '<button type="button" class="subtle small" data-clear-draft>ล้างร่าง เริ่มกรอกใหม่</button>';
+    body.insertBefore(bar, body.firstChild);
+
+    bar.querySelector('[data-clear-draft]').onclick = function () {
+      store.clear();
+      form.reset();
+      syncCaseDatePickersFromValues(form);
+      wireBudgetType(form);
+      bar.remove();
+      dialog.markClean();
+    };
+  }
+
+  /** Shared by the create dialog and the "ข้อมูลงาน" tab so the two never drift. */
+  function caseFormHtml(c) {
+    return '<div class="grid two">' +
+      field('Request_Date', 'วันที่รับเรื่อง',
+        '<div class="fp-wrap" id="reqDateFpWrap">' +
+          '<input type="text" id="Request_Date" name="Request_Date" data-input required placeholder="dd/mm/yyyy" value="' +
+          App.esc(toDisplayDate(c.Request_Date)) + '">' +
+          '<div class="fp-actions">' +
+            '<span class="fp-icon" title="เปิดปฏิทิน" data-toggle>' + CALENDAR_ICON_SVG + '</span>' +
+          '</div>' +
+        '</div>', true) +
+      field('Request_Ref', 'เอกสารอ้างอิง (หัวข้ออีเมล / เลข memo)',
+        '<input type="text" name="Request_Ref" required maxlength="200" value="' + App.esc(c.Request_Ref || '') + '">', true) +
+      field('Requester_Name', 'ชื่อผู้ขอ',
+        '<input type="text" name="Requester_Name" required maxlength="150" value="' + App.esc(c.Requester_Name || '') + '">', true) +
+      field('Requester_Email', 'อีเมลผู้ขอ',
+        '<input type="email" name="Requester_Email" maxlength="150" value="' + App.esc(c.Requester_Email || '') + '">') +
+      field('Department_Code', 'หน่วยงานที่ขอ',
+        '<select name="Department_Code" required>' + App.optionsFor('DEPARTMENT', c.Department_Code) + '</select>', true) +
+      field('Method', 'วิธีจัดซื้อ',
+        '<select name="Method" required>' + App.optionsFor('METHOD', c.Method || 'NORMAL') + '</select>', true) +
+      field('Budget_Type', 'ประเภทงบ',
+        '<select name="Budget_Type" required>' + App.optionsFor('BUDGET_TYPE', c.Budget_Type) + '</select>', true) +
+      field('Sub_Type', 'ประเภทย่อย',
+        '<select name="Sub_Type" required>' + App.optionsFor('SUB_TYPE', c.Sub_Type, c.Budget_Type || '\u0000') + '</select>', true) +
+      field('Budget_Type_Other', 'ระบุประเภทงบ',
+        '<input type="text" name="Budget_Type_Other" maxlength="200" ' +
+        'placeholder="เช่น งบส่วนกลาง งบโครงการพิเศษ" value="' +
+        App.esc(c.Budget_Type_Other || '') + '">', true) +
+      field('Required_Date', 'วันที่หน่วยงานต้องการ',
+        '<div class="fp-wrap has-clear" id="dueDateFpWrap">' +
+          '<input type="text" id="Required_Date" name="Required_Date" data-input placeholder="dd/mm/yyyy" value="' +
+          App.esc(toDisplayDate(c.Required_Date)) + '">' +
+          '<div class="fp-actions">' +
+            '<span class="fp-icon" title="ล้างวันที่" data-clear>' + CLEAR_ICON_SVG + '</span>' +
+            '<span class="fp-icon" title="เปิดปฏิทิน" data-toggle>' + CALENDAR_ICON_SVG + '</span>' +
+          '</div>' +
+        '</div>') +
+      '<div class="field span-all"><label>รายละเอียดงาน <span class="req">*</span></label>' +
+        '<textarea name="Description" required maxlength="2000">' + App.esc(c.Description || '') + '</textarea></div>' +
+      '<div class="field span-all field-inline">' +
+        '<input type="checkbox" id="Intake_Complete" name="Intake_Complete"' +
+          (c.Intake_Complete ? ' checked' : '') + '>' +
+        '<label for="Intake_Complete">ข้อมูลจากผู้ขอครบถ้วนแล้ว</label></div>' +
+      '<div class="field span-all"><label>สิ่งที่ยังขาด (ถ้ามี)</label>' +
+        '<textarea name="Intake_Note" maxlength="2000">' + App.esc(c.Intake_Note || '') + '</textarea></div>' +
+      '</div>';
+  }
+
+  function field(name, label, control, required) {
+    return '<div class="field"><label for="' + App.esc(name) + '">' + App.esc(label) +
+      (required ? ' <span class="req">*</span>' : '') + '</label>' + control + '</div>';
+  }
+
+  function wireBudgetType(form) {
+    wireCaseDatePickers(form);
+    var budget = form.Budget_Type;
+    var sub = form.Sub_Type;
+    var other = form.Budget_Type_Other;
+
+    function show(input, on) {
+      var field = input.closest('.field');
+      if (field) field.hidden = !on;
+      if (on) input.setAttribute('required', 'required'); else input.removeAttribute('required');
+      if (!on) input.value = '';
+    }
+
+    function apply(refreshOptions) {
+      var isOther = budget.value === OTHER_BUDGET_TYPE;
+      if (!isOther && refreshOptions) {
+        sub.innerHTML = App.optionsFor('SUB_TYPE', '', budget.value || '\u0000');
+      }
+      show(sub, !isOther);
+      show(other, isOther);
+    }
+
+    budget.addEventListener('change', function () { apply(true); });
+    apply(false);
+  }
+
+  function readCaseForm(form) {
+    var reqWrap = form.querySelector('#reqDateFpWrap');
+    var dueWrap = form.querySelector('#dueDateFpWrap');
+    return {
+      Request_Date: parseDisplayDateOnly(form.Request_Date.value, reqWrap ? reqWrap._fp : null),
+      Request_Ref: form.Request_Ref.value.trim(),
+      Requester_Name: form.Requester_Name.value.trim(),
+      Requester_Email: form.Requester_Email.value.trim(),
+      Department_Code: form.Department_Code.value,
+      Method: form.Method.value,
+      Budget_Type: form.Budget_Type.value,
+      Sub_Type: form.Sub_Type.value,
+      Budget_Type_Other: form.Budget_Type_Other.value.trim(),
+      Description: form.Description.value.trim(),
+      Required_Date: parseDisplayDateOnly(form.Required_Date.value, dueWrap ? dueWrap._fp : null),
+      Intake_Complete: form.Intake_Complete.checked,
+      Intake_Note: form.Intake_Note.value.trim()
+    };
+  }
+
+  App.registerView({ id: 'cases', label: 'งานของฉัน', render: render });
+
+  // Shared with the Case Detail "ข้อมูลงาน" tab.
+  App.caseForm = { html: caseFormHtml, read: readCaseForm, wire: wireBudgetType, field: field };
+})();
+</script>

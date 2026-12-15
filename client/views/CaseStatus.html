@@ -1,0 +1,239 @@
+<script>
+/**
+ * Closing a Case, the remaining status changes, and reopen.
+ *
+ * The buttons offered come from StatusEngine.allowedNextFor on the server, so
+ * the screen can never offer a move the server would refuse, and a move that is
+ * backwards or a cancellation asks for its reason before it is sent (SPEC §6.3).
+ */
+(function () {
+
+  /* ------------------------------------------------------- change status */
+
+  App.registerCaseHeaderAction({
+    label: 'เปลี่ยนสถานะ',
+    className: 'primary',
+    visible: function (ctx) {
+      return ctx.canEdit && (ctx.bundle.nextStatuses || []).some(function (s) {
+        return s.code !== 'CLOSED';
+      });
+    },
+    run: openStatusDialog
+  });
+
+  function openStatusDialog(ctx) {
+    var options = ctx.bundle.nextStatuses.filter(function (s) {
+      return s.code !== 'CLOSED';
+    }).map(function (s) {
+      return '<label class="field-inline" style="margin-bottom:8px">' +
+        '<input type="radio" name="toStatus" value="' + App.esc(s.code) + '" required>' +
+        '<span>' + App.esc(s.label) +
+          (s.backwards ? ' <span class="badge warn">ย้อนสถานะ</span>' : '') +
+          (s.requiresReason ? ' <span class="faint">ต้องระบุเหตุผล</span>' : '') +
+        '</span></label>';
+    }).join('');
+
+    var blockers = ctx.rules ? ctx.rules.blockers : [];
+    var submitting = false;
+
+    App.modal({
+      title: 'เปลี่ยนสถานะงาน ' + ctx.caseId,
+      submitLabel: 'เปลี่ยนสถานะ',
+      body:
+        App.alertHtml('error', 'ยังมีเงื่อนไขที่ไม่ผ่าน', blockers) +
+        '<p class="muted">สถานะปัจจุบัน: <strong>' + App.esc(App.statusLabel(ctx.caseRecord.Status)) +
+          '</strong></p>' + options +
+        '<div class="field" style="margin-top:12px"><label for="statusReason">เหตุผล</label>' +
+          '<textarea id="statusReason" name="reason" maxlength="500" ' +
+          'placeholder="บังคับเมื่อย้อนสถานะหรือยกเลิกงาน"></textarea></div>',
+      onSubmit: function (form, close) {
+        if (submitting) return;
+        var chosen = form.querySelector('input[name="toStatus"]:checked');
+        if (!chosen) return;
+        submitting = true;
+
+        var submitBtn = form.querySelector('button[type="submit"]');
+        var origText = submitBtn ? submitBtn.textContent : 'เปลี่ยนสถานะ';
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = 'กำลังบันทึก…';
+        }
+
+        App.api('api_changeStatus', ctx.caseId, chosen.value, ctx.caseRecord.Version,
+          form.reason.value.trim())
+          .then(function (result) {
+            close();
+            App.toast('เปลี่ยนสถานะเป็น ' + App.statusLabel(result.to) + ' แล้ว', 'ok');
+            App.showWarnings(result.warnings);
+            ctx.refresh();
+          }).catch(function (err) {
+            submitting = false;
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = origText;
+            }
+            App.showError(err);
+          });
+      }
+    });
+  }
+
+  /* --------------------------------------------------------------- close */
+
+  App.registerCaseHeaderAction({
+    label: 'ปิดงาน',
+    className: 'primary',
+    visible: function (ctx) {
+      return ctx.canEdit && App.state.permissions.canCloseCase &&
+        (ctx.bundle.nextStatuses || []).some(function (s) { return s.code === 'CLOSED'; });
+    },
+    run: openCloseDialog
+  });
+
+  function openCloseDialog(ctx) {
+    var c = ctx.caseRecord;
+    var submitting = false;
+
+    if (App.preloadVendors) App.preloadVendors();
+
+    App.modal({
+      title: 'ปิดงาน ' + c.Case_ID,
+      submitLabel: 'ปิดงาน',
+      body:
+        '<p class="muted">กรอกเลข PR ที่ออกจากระบบ EPICOR บริษัทที่จัดซื้อ มูลค่ารวมสุดท้าย ' +
+          'และผู้ขายที่ได้งาน ระบบจะบันทึกทั้งหมดพร้อมกับการปิดงาน</p>' +
+        '<div class="grid two">' +
+          App.caseForm.field('PR_No', 'เลข PR (EPICOR)',
+            '<input type="text" name="PR_No" required maxlength="50" autocomplete="off" value="' +
+            App.esc(c.PR_No || '') + '">', true) +
+          App.caseForm.field('PR_Date', 'วันที่ออก PR',
+            '<input type="date" name="PR_Date" value="' + App.esc(App.toInputDate(c.PR_Date)) + '">') +
+          '<div class="field span-all"><label for="Company_Code">บริษัทที่จัดซื้อ <span class="req">*</span></label>' +
+            '<select id="Company_Code" name="Company_Code" required>' +
+            App.optionsFor('COMPANY', c.Company_Code) + '</select></div>' +
+          App.caseForm.field('Final_Amount', 'มูลค่ารวมสุดท้าย (บาท)',
+            '<input type="text" name="Final_Amount" required ' +
+            'inputmode="decimal" autocomplete="off" value="' +
+            App.esc(c.Final_Amount === '' || c.Final_Amount === null || c.Final_Amount === undefined
+              ? '' : c.Final_Amount) + '">', true) +
+          App.caseForm.field('Awarded_Vendor_ID__input', 'ผู้ขายที่ได้งาน',
+            App.combobox.html({
+              name: 'Awarded_Vendor_ID',
+              placeholder: 'พิมพ์ชื่อผู้ขาย หรือเลขผู้เสียภาษี',
+              text: c.Awarded_Vendor_ID
+                ? ((ctx.vendorNames || {})[c.Awarded_Vendor_ID] || c.Awarded_Vendor_ID)
+                : '',
+              value: c.Awarded_Vendor_ID || ''
+            }), true) +
+          '<div class="field span-all"><label for="closeNote">หมายเหตุ (ไม่บังคับ)</label>' +
+            '<textarea id="closeNote" name="reason" maxlength="500" ' +
+            'placeholder="งานที่ซื้อร่วมกันหลายบริษัท ให้เลือกบริษัท ' +
+            '&quot;หลายบริษัท&quot; แล้วระบุที่นี่ว่าบริษัทใดบ้าง"></textarea></div>' +
+        '</div>',
+      onSubmit: function (form, close) {
+        if (submitting) return;
+        var prNo = form.PR_No.value.trim();
+        if (!prNo || !form.Company_Code.value) return;
+
+        var amount = form.Final_Amount.value.replace(/[,\s]/g, '');
+        if (!amount) return;
+        if (isNaN(Number(amount))) {
+          App.toast('มูลค่ารวมสุดท้ายต้องเป็นตัวเลข', 'bad');
+          form.Final_Amount.focus();
+          return;
+        }
+        if (Number(amount) < 0) {
+          App.toast('มูลค่ารวมสุดท้ายต้องไม่ติดลบ', 'bad');
+          form.Final_Amount.focus();
+          return;
+        }
+
+        if (!form.Awarded_Vendor_ID.value) {
+          App.toast('กรุณาเลือกผู้ขายที่ได้งานจากรายการ', 'bad');
+          var box = form.querySelector('#Awarded_Vendor_ID__input');
+          if (box) box.focus();
+          return;
+        }
+
+        submitting = true;
+        var submitBtn = form.querySelector('button[type="submit"]');
+        var origText = submitBtn ? submitBtn.textContent : 'ปิดงาน';
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = 'กำลังปิดงาน…';
+        }
+
+        App.api('api_closeCase', ctx.caseId, {
+          prNo: prNo,
+          prDate: form.PR_Date.value,
+          companyCode: form.Company_Code.value,
+          finalAmount: amount,
+          awardedVendorId: form.Awarded_Vendor_ID.value,
+          version: c.Version,
+          reason: form.reason.value.trim()
+        }).then(function () {
+          close();
+          App.toast('ปิดงานแล้ว', 'ok');
+          ctx.refresh();
+        }).catch(function (err) {
+          submitting = false;
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = origText;
+          }
+          App.showError(err);
+        });
+      },
+      onOpen: function (form) {
+        App.combobox.wire(form, {
+          name: 'Awarded_Vendor_ID',
+          search: searchVendors,
+          emptyText: 'ไม่พบผู้ขายรายนี้ในทะเบียน — เพิ่มได้ที่เมนู "ผู้ขาย" แล้วกลับมาเลือกอีกครั้ง'
+        });
+      }
+    });
+  }
+
+  // ใช้ Cache รายชื่อผู้ขายบนหน้าจอทันทีใน 0.00 วินาที ไม่ยิง Request ซ้ำทุกตัวอักษร
+  function searchVendors(query) {
+    var q = String(query || '').trim().toLowerCase();
+    if (App.state._vendorListCache) {
+      var hits = App.state._vendorListCache.filter(function (v) {
+        if (!q) return true;
+        return v.label.toLowerCase().indexOf(q) !== -1 ||
+               (v.hint && v.hint.toLowerCase().indexOf(q) !== -1);
+      });
+      if (!q || hits.length > 0 || !App.state._vendorListTruncated) {
+        return Promise.resolve(hits);
+      }
+    }
+    return App.api('api_searchVendors', query).then(function (data) {
+      return (data.vendors || []).map(function (v) {
+        return { id: v.Vendor_ID, label: v.Vendor_Name, hint: v.Tax_ID || '' };
+      });
+    });
+  }
+
+  /* -------------------------------------------------------------- reopen */
+
+  App.registerCaseHeaderAction({
+    label: 'Reopen',
+    visible: function (ctx) {
+      return App.state.permissions.canReopen &&
+        (ctx.caseRecord.Status === 'CLOSED' || ctx.caseRecord.Status === 'CANCELLED');
+    },
+    run: function (ctx) {
+      App.askReason('เปิดงานที่ปิดไปแล้ว',
+        'ระบบจะย้อนงานกลับไปยังสถานะก่อนหน้าที่อ่านจากประวัติการแก้ไข')
+        .then(function (reason) {
+          App.api('api_reopenCase', ctx.caseId, reason).then(function (result) {
+            App.toast('เปิดงานใหม่แล้ว กลับไปที่ ' + App.statusLabel(result.restoredTo), 'ok');
+            App.showWarnings(result.warnings);
+            ctx.refresh();
+          }).catch(App.showError);
+        });
+    }
+  });
+
+})();
+</script>

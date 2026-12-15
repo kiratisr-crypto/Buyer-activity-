@@ -1,0 +1,711 @@
+<script>
+/**
+ * App.js — router, shared state and the google.script.run wrapper.
+ *
+ * Two rules the views rely on:
+ *   1. Every value that comes from the server is rendered through esc(); nothing
+ *      is ever interpolated raw into innerHTML (SPEC §11, XSS).
+ *   2. Views and Case Detail tabs register themselves, so a future module adds a
+ *      tab without editing this file or any existing view (SPEC §10.5).
+ */
+var App = (function () {
+
+  var state = {
+    user: null,
+    permissions: {},
+    lists: {},
+    statuses: [],
+    hints: {},
+    settings: {},
+    buyers: [],
+    route: { name: 'cases', param: null },
+    ready: false
+  };
+
+  /** Shown when neither the activity type nor the sheet offers wording of its own. */
+  var DEFAULT_HINT = 'สรุปสั้นๆ ว่าทำอะไร ได้ผลอย่างไร และขั้นตอนต่อไปคืออะไร';
+
+  var views = {};
+  var viewOrder = [];
+  var caseTabs = [];
+  var caseHeaderActions = [];
+  var pending = 0;
+
+  /* ------------------------------------------------------------ server calls */
+
+  function request(name, args, quiet) {
+    if (!quiet) setBusy(1);
+    return new Promise(function (resolve, reject) {
+      function done() { if (!quiet) setBusy(-1); }
+      google.script.run
+        .withSuccessHandler(function (response) {
+          done();
+          if (!response) return reject({ code: 'INTERNAL', message: 'เซิร์ฟเวอร์ไม่ได้ตอบกลับ' });
+          if (response.ok) return resolve(response.data);
+          reject(response.error || { code: 'INTERNAL', message: 'เกิดข้อผิดพลาดที่ไม่ทราบสาเหตุ' });
+        })
+        .withFailureHandler(function (err) {
+          done();
+          reject({ code: 'INTERNAL', message: (err && err.message) || 'เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ' });
+        })[name].apply(null, args);
+    });
+  }
+
+  function api(name) {
+    return request(name, Array.prototype.slice.call(arguments, 1), false);
+  }
+
+  function setBusy(delta) {
+    pending = Math.max(0, pending + delta);
+    var bar = document.getElementById('busyBar');
+    if (bar) bar.style.display = pending > 0 ? 'block' : 'none';
+  }
+
+  /** Runs fn once every in-flight server call has settled. */
+  function whenIdle(fn) {
+    if (pending === 0) {
+      setTimeout(fn, 0);
+      return;
+    }
+    var timer = setInterval(function () {
+      if (pending > 0) return;
+      clearInterval(timer);
+      fn();
+    }, 120);
+  }
+
+  /* -------------------------------------------------------------- formatting */
+
+  /** Every control in a form, in document order. */
+  function fieldsOf(form) {
+    return Array.prototype.slice.call(form.querySelectorAll('input, select, textarea'));
+  }
+
+  function esc(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  /** dd/MM/yyyy in the Gregorian calendar (SPEC §3). */
+  function fmtDate(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return pad(d.getDate()) + '/' + pad(d.getMonth() + 1) + '/' + d.getFullYear();
+  }
+
+  function fmtDateTime(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return fmtDate(iso) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  /** yyyy-MM-dd, the value format an <input type="date"> expects. */
+  function toInputDate(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+
+  function pad(n) { return n < 10 ? '0' + n : String(n); }
+
+  function fmtMoney(value) {
+    if (value === null || value === undefined || value === '') return '';
+    var n = Number(value);
+    if (isNaN(n)) return '';
+    return n.toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  /** The active entries of one Config_Lists list, as the server sent them. */
+  function listOf(listName) {
+    return state.lists[listName] || [];
+  }
+
+  function hasCode(listName, code) {
+    return listOf(listName).some(function (it) { return it.code === code; });
+  }
+
+  /** Thai label for a code, falling back to the code itself. */
+  function labelOf(listName, code) {
+    if (!code) return '';
+    var items = listOf(listName);
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].code === code) return items[i].label;
+    }
+    return code;
+  }
+
+  function codeFromLabel(listName, text) {
+    if (!text) return '';
+    var wanted = String(text).trim();
+    var folded = wanted.toUpperCase();
+    var items = listOf(listName);
+    for (var i = 0; i < items.length; i++) {
+      if (String(items[i].code).toUpperCase() === folded) return items[i].code;
+    }
+    for (var j = 0; j < items.length; j++) {
+      if (String(items[j].label).trim() === wanted) return items[j].code;
+    }
+    return wanted;
+  }
+
+  function hintOf(code) {
+    var text = (code && state.hints[code]) || state.hints.DEFAULT || DEFAULT_HINT;
+    return String(text).split('|').join('\n');
+  }
+
+  function statusLabel(code) {
+    for (var i = 0; i < state.statuses.length; i++) {
+      if (state.statuses[i].code === code) return state.statuses[i].label;
+    }
+    return code || '';
+  }
+
+  function statusBadgeClass(code) {
+    if (code === 'CANCELLED') return 'bad';
+    if (code === 'CLOSED') return 'ok';
+    return 'info';
+  }
+
+  /** <option> markup for a config list, optionally filtered by parent code. */
+  function optionsFor(listName, selected, parentCode, placeholder) {
+    var items = listOf(listName).filter(function (it) {
+      if (parentCode === undefined || parentCode === null || parentCode === '') return true;
+      return !it.parent || it.parent === parentCode;
+    });
+    var html = placeholder === false ? '' : '<option value="">' + esc(placeholder || '— เลือก —') + '</option>';
+    items.forEach(function (it) {
+      html += '<option value="' + esc(it.code) + '"' + (it.code === selected ? ' selected' : '') + '>' +
+        esc(it.label) + '</option>';
+    });
+    return html;
+  }
+
+  /* --------------------------------------------------------------- messaging */
+
+  function toast(message, kind) {
+    var host = document.getElementById('toastHost');
+    var el = document.createElement('div');
+    el.className = 'toast' + (kind ? ' ' + kind : '');
+    el.textContent = message;
+    host.appendChild(el);
+    setTimeout(function () { el.remove(); }, kind === 'bad' ? 7000 : 3500);
+  }
+
+  /** Turns a server error envelope into something a buyer can act on. */
+  function showError(error) {
+    var e = error || {};
+    if (e.code === 'CONFLICT') {
+      toast('ข้อมูลถูกแก้ไขโดยผู้อื่น กรุณาโหลดใหม่', 'bad');
+      return;
+    }
+    toast(e.message || 'เกิดข้อผิดพลาด', 'bad');
+  }
+
+  /** Renders blocking errors in red and non-blocking warnings in yellow (SPEC §8). */
+  function alertHtml(kind, title, messages) {
+    if (!messages || messages.length === 0) return '';
+    var html = '<div class="alert ' + kind + '"><strong>' + esc(title) + '</strong><ul>';
+    messages.forEach(function (m) { html += '<li>' + esc(m) + '</li>'; });
+    return html + '</ul></div>';
+  }
+
+  function showWarnings(warnings) {
+    (warnings || []).forEach(function (w) { toast(w, ''); });
+  }
+
+  /* ------------------------------------------------------------------ modal */
+
+  /** Opens a modal. `build` returns HTML; `onSubmit(form, close)` handles the primary action. */
+  function modal(options) {
+    var backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop';
+    backdrop.innerHTML =
+      '<div class="modal' + (options.wide ? ' wide' : '') + '" role="dialog" aria-modal="true">' +
+        '<div class="modal-header"><h3>' + esc(options.title) + '</h3>' +
+          '<button type="button" class="subtle" data-close aria-label="ปิด">✕</button></div>' +
+        '<form><div class="modal-body">' + options.body + '</div>' +
+        '<div class="modal-footer">' +
+          '<button type="button" data-close>ยกเลิก</button>' +
+          '<button type="submit" class="primary">' + esc(options.submitLabel || 'บันทึก') + '</button>' +
+        '</div></form>' +
+      '</div>';
+    document.body.appendChild(backdrop);
+
+    function close() { backdrop.remove(); }
+
+    var form = backdrop.querySelector('form');
+    var submitButton = form.querySelector('button[type="submit"]');
+
+    var baseline = null;
+    function snapshot() {
+      return fieldsOf(form).map(function (el) {
+        return el.type === 'checkbox' || el.type === 'radio' ? String(el.checked) : el.value;
+      }).join('\u0000');
+    }
+    function markClean() { baseline = snapshot(); }
+    function isDirty() { return baseline !== null && snapshot() !== baseline; }
+
+    function cancelAndClose() {
+      if (options.onCancel) options.onCancel();
+      close();
+    }
+
+    function requestClose() {
+      if (!isDirty()) {
+        cancelAndClose();
+        return;
+      }
+      confirmAction('ปิดหน้าต่างนี้?', 'ข้อมูลที่กรอกไว้จะหายไป', 'ปิดหน้าต่าง')
+        .then(function (ok) { if (ok) cancelAndClose(); });
+    }
+
+    backdrop.querySelectorAll('[data-close]').forEach(function (b) { b.onclick = requestClose; });
+
+    var pressedOnBackdrop = false;
+    backdrop.addEventListener('mousedown', function (e) {
+      pressedOnBackdrop = e.target === backdrop;
+    });
+    backdrop.onclick = function (e) {
+      if (e.target === backdrop && pressedOnBackdrop) requestClose();
+    };
+
+    form.onsubmit = function (e) {
+      e.preventDefault();
+      if (submitButton.disabled) return;
+      submitButton.disabled = true;
+      options.onSubmit(form, close);
+      whenIdle(function () {
+        if (document.body.contains(backdrop)) submitButton.disabled = false;
+      });
+    };
+    if (options.onOpen) options.onOpen(form, close);
+    markClean();
+    var first = form.querySelector('input, select, textarea');
+    if (first) first.focus();
+    return { close: close, form: form, markClean: markClean };
+  }
+
+  function askReason(title, message) {
+    return new Promise(function (resolve) {
+      modal({
+        title: title,
+        submitLabel: 'ยืนยัน',
+        body: (message ? '<p class="muted">' + esc(message) + '</p>' : '') +
+          '<div class="field"><label for="reasonInput">เหตุผล <span class="req">*</span></label>' +
+          '<textarea id="reasonInput" name="reason" required maxlength="500" ' +
+          'placeholder="ระบุเหตุผลเพื่อบันทึกไว้ในประวัติการแก้ไข"></textarea></div>',
+        onSubmit: function (form, close) {
+          var reason = form.reason.value.trim();
+          if (!reason) return;
+          close();
+          resolve(reason);
+        }
+      });
+    });
+  }
+
+  function confirmAction(title, message, confirmLabel) {
+    return new Promise(function (resolve) {
+      modal({
+        title: title,
+        submitLabel: confirmLabel || 'ยืนยัน',
+        body: '<p>' + esc(message) + '</p>',
+        onSubmit: function (form, close) { close(); resolve(true); },
+        onCancel: function () { resolve(false); }
+      });
+    });
+  }
+
+  /* --------------------------------------------------------------- combobox */
+
+  var combobox = (function () {
+
+    var MAX_RESULTS = 25;
+
+    function html(options) {
+      var o = options || {};
+      return '<div class="combo" data-combo="' + esc(o.name) + '">' +
+        '<input type="text" class="combo-input" id="' + esc(o.name) + '__input" ' +
+          'autocomplete="off" role="combobox" ' +
+          'aria-expanded="false" aria-autocomplete="list" ' +
+          'placeholder="' + esc(o.placeholder || 'พิมพ์เพื่อค้นหา…') + '" ' +
+          'value="' + esc(o.text || '') + '">' +
+        '<input type="hidden" name="' + esc(o.name) + '" value="' + esc(o.value || '') + '">' +
+        '<ul class="combo-list" role="listbox" hidden></ul>' +
+        '<div class="combo-note" hidden></div>' +
+        '</div>';
+    }
+
+    function wire(form, options) {
+      var o = options || {};
+      var root = form.querySelector('[data-combo="' + o.name + '"]');
+      if (!root) return;
+
+      var input = root.querySelector('.combo-input');
+      var hidden = root.querySelector('input[type="hidden"]');
+      var list = root.querySelector('.combo-list');
+      var note = root.querySelector('.combo-note');
+
+      var items = [];
+      var active = -1;
+      var seq = 0;
+      var chosenText = input.value.trim();
+
+      function setNote(message) {
+        note.textContent = message || '';
+        note.hidden = !message;
+      }
+
+      function close() {
+        list.hidden = true;
+        input.setAttribute('aria-expanded', 'false');
+        active = -1;
+      }
+
+      function paint() {
+        if (!items.length) {
+          close();
+          return;
+        }
+        list.innerHTML = items.map(function (item, i) {
+          return '<li class="combo-item" role="option" data-index="' + i + '" ' +
+            'aria-selected="' + (i === active) + '">' + esc(item.label) +
+            (item.hint ? '<span class="faint"> · ' + esc(item.hint) + '</span>' : '') + '</li>';
+        }).join('');
+        list.hidden = false;
+        input.setAttribute('aria-expanded', 'true');
+      }
+
+      function choose(i) {
+        var item = items[i];
+        if (!item) return;
+        hidden.value = item.id;
+        input.value = item.label;
+        chosenText = input.value.trim();
+        setNote('');
+        close();
+      }
+
+      function clearChoice() {
+        hidden.value = '';
+        chosenText = '';
+      }
+
+      function run(query) {
+        var mine = ++seq;
+        // แสดงสถานะกำลังโหลดเล็กๆ เฉพาะตอนที่ยังไม่มีรายการในหน้าจอ
+        if (!items.length && !state._vendorListCache) {
+          setNote('กำลังโหลดรายชื่อ…');
+        }
+        o.search(query).then(function (results) {
+          if (mine !== seq) return;
+          items = (results || []).slice(0, MAX_RESULTS);
+          active = -1;
+          paint();
+          setNote(!items.length && query ? (o.emptyText || 'ไม่พบรายการที่ตรงกับคำค้น') : '');
+        }).catch(function () {
+          if (mine !== seq) return;
+          items = [];
+          close();
+          setNote('ค้นหาไม่สำเร็จ กรุณาลองใหม่');
+        });
+      }
+
+      // ทำงานทันทีโดยไม่หน่วง Debounce เพราะข้อมูลถูก Cache ไว้ในเครื่องแล้ว
+      input.addEventListener('input', function () {
+        clearChoice();
+        setNote('');
+        run(input.value.trim());
+      });
+
+      input.addEventListener('focus', function () {
+        if (items.length && !input.value.trim()) {
+          paint();
+        } else {
+          run(input.value.trim());
+        }
+      });
+
+      input.addEventListener('click', function () {
+        if (list.hidden) {
+          if (items.length) paint(); else run(input.value.trim());
+        }
+      });
+
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') { close(); return; }
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          if (!items.length) return;
+          e.preventDefault();
+          if (list.hidden) { paint(); return; }
+          active = e.key === 'ArrowDown'
+            ? Math.min(active + 1, items.length - 1)
+            : Math.max(active - 1, 0);
+          paint();
+          var el = list.querySelector('[data-index="' + active + '"]');
+          if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+          return;
+        }
+        if (e.key === 'Enter' && !list.hidden && active >= 0) {
+          e.preventDefault();
+          choose(active);
+        }
+      });
+
+      list.addEventListener('mousedown', function (e) {
+        var li = e.target.closest('[data-index]');
+        if (!li) return;
+        e.preventDefault();
+        choose(Number(li.dataset.index));
+      });
+
+      input.addEventListener('blur', function () {
+        setTimeout(function () {
+          if (document.hidden || !document.hasFocus()) return;
+          close();
+          if (input.value.trim() !== chosenText) {
+            var typed = input.value.trim();
+            clearChoice();
+            input.value = '';
+            if (typed) setNote(o.emptyText || 'ยังไม่ได้เลือกจากรายการ');
+          }
+        }, 120);
+      });
+    }
+
+    return { html: html, wire: wire };
+  })();
+
+  /* ------------------------------------------------- views and case-detail tabs */
+
+  function registerView(view) {
+    views[view.id] = view;
+    if (viewOrder.indexOf(view.id) === -1) viewOrder.push(view.id);
+  }
+
+  function registerCaseTab(tab) {
+    caseTabs.push(tab);
+    caseTabs.sort(function (a, b) { return (a.order || 100) - (b.order || 100); });
+  }
+
+  function getCaseTabs(ctx) {
+    return caseTabs.filter(function (t) { return !t.visible || t.visible(ctx); });
+  }
+
+  function registerCaseHeaderAction(action) {
+    caseHeaderActions.push(action);
+    caseHeaderActions.sort(function (a, b) { return (a.order || 100) - (b.order || 100); });
+  }
+
+  function getCaseHeaderActions(ctx) {
+    return caseHeaderActions.filter(function (a) { return !a.visible || a.visible(ctx); });
+  }
+
+  /* ----------------------------------------------------------------- routing */
+
+  function parseHash() {
+    var raw = (location.hash || '#/cases').replace(/^#\/?/, '');
+    var parts = raw.split('/');
+    return { name: parts[0] || 'cases', param: parts[1] ? decodeURIComponent(parts[1]) : null };
+  }
+
+  function go(path) {
+    location.hash = '#/' + path;
+  }
+
+  function navigate() {
+    state.route = parseHash();
+    var view = views[state.route.name] || views.cases;
+    renderNav();
+    var host = document.getElementById('app');
+    host.innerHTML = '<div class="loading"><span class="spinner"></span> กำลังโหลด…</div>';
+    try {
+      view.render(host, state.route.param);
+    } catch (e) {
+      host.innerHTML = '<div class="alert error">แสดงผลไม่สำเร็จ: ' + esc(e.message) + '</div>';
+    }
+  }
+
+  function renderNav() {
+    var nav = document.getElementById('mainNav');
+    var html = '';
+    viewOrder.forEach(function (id) {
+      var view = views[id];
+      if (view.hidden) return;
+      if (view.visible && !view.visible(state)) return;
+      var current = state.route.name === id ? ' aria-current="page"' : '';
+      html += '<button type="button" data-view="' + esc(id) + '"' + current + '>' + esc(view.label) + '</button>';
+    });
+    nav.innerHTML = html;
+    nav.querySelectorAll('[data-view]').forEach(function (b) {
+      b.onclick = function () { go(b.dataset.view); };
+    });
+  }
+
+  /* ------------------------------------------------------------------- drafts */
+  /* เก็บข้อมูลร่างลง localStorage บนเบราว์เซอร์แทนการยิงเขียน Google Sheets ทุก 2 วินาที */
+
+  function draft(kind, scope) {
+    var DEBOUNCE_MS = 400;
+    var timer = null;
+    var userKey = (state.user && state.user.email) ? state.user.email : 'anon';
+    var storageKey = 'proc_draft_' + userKey + '_' + kind + '_' + (scope || 'global');
+
+    function read(form) {
+      var fields = {};
+      fieldsOf(form).forEach(function (el) {
+        if (!el.name) return;
+        fields[el.name] = el.type === 'checkbox' ? !!el.checked : el.value;
+      });
+      var combos = {};
+      form.querySelectorAll('[data-combo]').forEach(function (box) {
+        var name = box.getAttribute('data-combo');
+        var visible = box.querySelector('.combo-input');
+        if (name && visible) combos[name] = visible.value;
+      });
+      return { fields: fields, combos: combos };
+    }
+
+    function fill(form, fields) {
+      var restored = false;
+      fieldsOf(form).forEach(function (el) {
+        if (!el.name || !Object.prototype.hasOwnProperty.call(fields, el.name)) return;
+        var value = fields[el.name];
+        if (el.type === 'checkbox') el.checked = !!value;
+        else el.value = value === null || value === undefined ? '' : value;
+        if (el.type === 'checkbox' ? el.checked : String(el.value) !== '') restored = true;
+      });
+      return restored;
+    }
+
+    function write(form, data) {
+      if (!data || !data.fields) return false;
+
+      fill(form, data.fields);
+      fieldsOf(form).forEach(function (el) {
+        if (el.tagName === 'SELECT' && el.name && data.fields[el.name]) {
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      });
+      var restored = fill(form, data.fields);
+
+      Object.keys(data.combos || {}).forEach(function (name) {
+        var visible = form.querySelector('[data-combo="' + name + '"] .combo-input');
+        if (visible) visible.value = data.combos[name];
+      });
+      return restored;
+    }
+
+    return {
+      restore: function (form) {
+        try {
+          var raw = localStorage.getItem(storageKey);
+          if (!raw) return Promise.resolve(false);
+          var parsed = JSON.parse(raw);
+          return Promise.resolve(write(form, parsed));
+        } catch (e) {
+          return Promise.resolve(false);
+        }
+      },
+
+      watch: function (form) {
+        function schedule() {
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(function () {
+            try {
+              var values = read(form);
+              localStorage.setItem(storageKey, JSON.stringify(values));
+            } catch (e) {}
+          }, DEBOUNCE_MS);
+        }
+        form.addEventListener('input', schedule);
+        form.addEventListener('change', schedule);
+      },
+
+      clear: function () {
+        if (timer) clearTimeout(timer);
+        try {
+          localStorage.removeItem(storageKey);
+        } catch (e) {}
+        return Promise.resolve();
+      }
+    };
+  }
+
+  /* ------------------------------------------------------------------ startup */
+
+  function applyBootstrap(data) {
+    state.user = data.user;
+    state.permissions = data.permissions;
+    state.lists = data.lists;
+    state.statuses = data.statuses;
+    state.hints = data.hints || {};
+    state.settings = data.settings;
+    state.buyers = data.buyers;
+    state.ready = true;
+    window.addEventListener('hashchange', navigate);
+    navigate();
+
+    // แอบโหลดรายชื่อผู้ขายเตรียมไว้เบื้องหลังทันทีตั้งแต่เปิดเว็บเสร็จ
+    setTimeout(function () {
+      if (App.preloadVendors) App.preloadVendors();
+    }, 50);
+  }
+
+  function start() {
+    if (window.__BOOTSTRAP__) {
+      var preloaded = window.__BOOTSTRAP__;
+      delete window.__BOOTSTRAP__;
+      applyBootstrap(preloaded);
+      return;
+    }
+
+    api('api_bootstrap').then(applyBootstrap).catch(function (error) {
+      document.getElementById('app').innerHTML =
+        '<div class="alert error"><strong>เข้าใช้งานไม่ได้</strong><br>' + esc(error.message) + '</div>';
+    });
+  }
+
+  return {
+    state: state,
+    api: api,
+    esc: esc,
+    fmtDate: fmtDate,
+    fmtDateTime: fmtDateTime,
+    toInputDate: toInputDate,
+    fmtMoney: fmtMoney,
+    listOf: listOf,
+    hasCode: hasCode,
+    labelOf: labelOf,
+    codeFromLabel: codeFromLabel,
+    draft: draft,
+    hintOf: hintOf,
+    statusLabel: statusLabel,
+    statusBadgeClass: statusBadgeClass,
+    optionsFor: optionsFor,
+    toast: toast,
+    showError: showError,
+    showWarnings: showWarnings,
+    alertHtml: alertHtml,
+    modal: modal,
+    askReason: askReason,
+    combobox: combobox,
+    confirmAction: confirmAction,
+    registerView: registerView,
+    registerCaseTab: registerCaseTab,
+    getCaseTabs: getCaseTabs,
+    registerCaseHeaderAction: registerCaseHeaderAction,
+    getCaseHeaderActions: getCaseHeaderActions,
+    go: go,
+    navigate: navigate,
+    start: start
+  };
+})();
+</script>

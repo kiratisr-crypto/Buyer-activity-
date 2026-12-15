@@ -1,0 +1,1059 @@
+<script>
+/**
+ * Case Detail tab: Activity (SPEC §8.2).
+ *
+ * A timeline ordered by when the work happened, with the form to record the next
+ * entry. Performed_By is shown but never editable: the server always writes the
+ * person who pressed save.
+ */
+(function () {
+
+  var vendorPreloadInFlight = false;
+
+  // โหลด Flatpickr CSS & JS อัตโนมัติสำหรับปฏิทินเลือกวันและเวลา
+  function ensureFlatpickr(callback) {
+    if (!document.querySelector('link[data-fp-css]')) {
+      var link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = 'https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css';
+      link.setAttribute('data-fp-css', '1');
+      document.head.appendChild(link);
+    }
+    if (!document.querySelector('style[data-fp-custom]')) {
+      var st = document.createElement('style');
+      st.setAttribute('data-fp-custom', '1');
+      st.textContent =
+        '.fp-wrap{position:relative;display:flex;align-items:center;width:100%}' +
+        '.fp-wrap input{width:100%;padding-right:36px;cursor:pointer;background:#fff}' +
+        '.fp-wrap.has-clear input{padding-right:58px}' +
+        '.fp-wrap .fp-actions{position:absolute;right:8px;display:inline-flex;align-items:center;gap:2px}' +
+        '.fp-wrap .fp-icon{display:inline-flex;align-items:center;justify-content:center;color:#475569;cursor:pointer;padding:3px;border-radius:4px}' +
+        '.fp-wrap .fp-icon:hover{color:#0f172a;background:#f1f5f9}';
+      document.head.appendChild(st);
+    }
+    if (typeof flatpickr !== 'undefined') {
+      callback();
+      return;
+    }
+    var existing = document.querySelector('script[data-fp-js]');
+    if (existing) {
+      existing.addEventListener('load', callback);
+      return;
+    }
+    var s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/flatpickr';
+    s.setAttribute('data-fp-js', '1');
+    s.onload = callback;
+    document.head.appendChild(s);
+  }
+
+  // แอบโหลดรายชื่อผู้ขายมาเก็บไว้ในหน่วยความจำหน้าจอ ล่วงหน้า
+  function ensureVendorsCached() {
+    if (App.state._vendorListCache) {
+      return Promise.resolve(App.state._vendorListCache);
+    }
+    if (vendorPreloadInFlight) {
+      return new Promise(function (resolve) {
+        var timer = setInterval(function () {
+          if (!vendorPreloadInFlight) {
+            clearInterval(timer);
+            resolve(App.state._vendorListCache || null);
+          }
+        }, 100);
+      });
+    }
+    vendorPreloadInFlight = true;
+    return App.api('api_searchVendors', '').then(function (data) {
+      vendorPreloadInFlight = false;
+      var mapped = (data.vendors || []).map(function (v) {
+        return { id: v.Vendor_ID, label: v.Vendor_Name, hint: v.Tax_ID || '' };
+      });
+      App.state._vendorListCache = mapped;
+      App.state._vendorListTruncated = !!data.truncated;
+      return mapped;
+    }).catch(function () {
+      vendorPreloadInFlight = false;
+      return null;
+    });
+  }
+
+  App.preloadVendors = ensureVendorsCached;
+
+  App.registerCaseTab({
+    id: 'activity',
+    label: 'Activity',
+    order: 40,
+    render: render
+  });
+
+  function render(host, ctx) {
+    ensureVendorsCached();
+    ensureFlatpickr(function () {});
+
+    var canLog = ctx.permissions.canLogActivity;
+    host.innerHTML =
+      '<div class="btn-row" style="margin-bottom:16px">' +
+        (canLog ? '<button type="button" class="primary" id="addActivityBtn">+ บันทึกกิจกรรม</button>' : '') +
+        '<span class="faint">บันทึกในชื่อ ' + App.esc(App.state.user.email) + '</span>' +
+      '</div>' +
+      (ctx.activities.length ? timeline(ctx) : '<div class="empty">ยังไม่มีการบันทึกกิจกรรมในงานนี้</div>');
+
+    var add = host.querySelector('#addActivityBtn');
+    if (add) add.onclick = function () { openForm(ctx, null); };
+
+    host.querySelectorAll('[data-editact]').forEach(function (b) {
+      b.onclick = function () { openForm(ctx, findActivity(ctx, b.dataset.editact)); };
+    });
+    host.querySelectorAll('[data-delact]').forEach(function (b) {
+      b.onclick = function () { removeActivity(ctx, findActivity(ctx, b.dataset.delact)); };
+    });
+    host.querySelectorAll('[data-done]').forEach(function (box) {
+      box.onchange = function () {
+        var activity = findActivity(ctx, box.dataset.done);
+        box.disabled = true;
+        App.api('api_setNextActionDone', activity.Activity_ID, box.checked, activity.Version)
+          .then(function (res) {
+            box.disabled = false;
+            App.toast(box.checked ? 'ทำเครื่องหมายว่าเสร็จแล้ว' : 'ยกเลิกเครื่องหมายเสร็จแล้ว', 'ok');
+            if (res && res.activity) {
+              applyLocalActivity(ctx, res.activity, false, res.rules);
+            } else {
+              activity.Next_Action_Done = box.checked;
+              activity.Version = Number(activity.Version || 0) + 1;
+              ctx.updateLocalCase(null, null);
+            }
+          }).catch(function (error) {
+            box.disabled = false;
+            box.checked = !box.checked;
+            App.showError(error);
+          });
+      };
+    });
+  }
+
+  function findActivity(ctx, id) {
+    return ctx.activities.filter(function (a) { return a.Activity_ID === id; })[0];
+  }
+
+  /** อัปเดตรายการ Activity ในหน่วยความจำหน้าจอและวาดใหม่ทันทีโดยไม่ต้องยิง api_getCase ซ้ำ */
+  function applyLocalActivity(ctx, savedRecord, isDeleted, updatedRules) {
+    if (!ctx.bundle) {
+      ctx.refresh();
+      return;
+    }
+    var list = ctx.bundle.activities || [];
+    if (isDeleted) {
+      ctx.bundle.activities = list.filter(function (item) {
+        return item.Activity_ID !== savedRecord.Activity_ID;
+      });
+    } else if (savedRecord) {
+      var replaced = false;
+      ctx.bundle.activities = list.map(function (item) {
+        if (item.Activity_ID === savedRecord.Activity_ID) {
+          replaced = true;
+          return savedRecord;
+        }
+        return item;
+      });
+      if (!replaced) {
+        ctx.bundle.activities.unshift(savedRecord);
+      }
+      ctx.bundle.activities.sort(function (a, b) {
+        return new Date(b.Activity_Date).getTime() - new Date(a.Activity_Date).getTime();
+      });
+      if (savedRecord.Vendor_ID && !ctx.bundle.vendorNames[savedRecord.Vendor_ID]) {
+        var cachedVendor = (App.state._vendorListCache || []).filter(function (v) {
+          return v.id === savedRecord.Vendor_ID;
+        })[0];
+        if (cachedVendor) {
+          ctx.bundle.vendorNames[savedRecord.Vendor_ID] = cachedVendor.label;
+        }
+      }
+    }
+    ctx.updateLocalCase(null, updatedRules || null);
+  }
+
+  function timeline(ctx) {
+    var vendorNames = ctx.vendorNames;
+
+    return '<ul class="timeline">' + ctx.activities.map(function (a) {
+      var mine = a.Performed_By === App.state.user.email;
+      var canTouch = ctx.canEdit || (mine && ctx.permissions.canLogActivity);
+      return '<li>' +
+        '<div class="when">' + App.esc(App.fmtDateTime(a.Activity_Date)) +
+          ' · <span class="badge info">' + App.esc(App.labelOf('ACTIVITY_TYPE', a.Activity_Type)) + '</span>' +
+          (a.Channel ? ' <span class="badge">' + App.esc(App.labelOf('CHANNEL', a.Channel)) + '</span>' : '') +
+          (a.Vendor_ID ? ' <span class="badge">' + App.esc(vendorNames[a.Vendor_ID] || a.Vendor_ID) + '</span>' : '') +
+        '</div>' +
+        '<div class="what">' + App.esc(a.Activity_Description) + '</div>' +
+        (a.Next_Action ? nextActionBlock(a, canTouch) : '') +
+        (a.Attachment_URL
+          ? '<div><a href="' + App.esc(a.Attachment_URL) + '" target="_blank" rel="noopener">ไฟล์แนบ</a></div>'
+          : '') +
+        '<div class="who">บันทึกโดย ' + App.esc(a.Performed_By) +
+          ' · บันทึกเมื่อ ' + App.esc(App.fmtDateTime(a.Created_At)) +
+          (canTouch
+            ? ' · <button type="button" class="link-btn" data-editact="' + App.esc(a.Activity_ID) + '">แก้ไข</button>' +
+              ' · <button type="button" class="link-btn" data-delact="' + App.esc(a.Activity_ID) + '">ลบ</button>'
+            : '') +
+        '</div>' +
+        '</li>';
+    }).join('') + '</ul>';
+  }
+
+  function nextActionBlock(a, canTouch) {
+    var overdue = !a.Next_Action_Done && a.Next_Action_Date &&
+      new Date(a.Next_Action_Date) < new Date(new Date().toDateString());
+    return '<div class="alert ' + (overdue ? 'warn' : 'info') + '" style="margin:8px 0">' +
+      '<label class="field-inline" style="margin:0">' +
+        '<input type="checkbox" data-done="' + App.esc(a.Activity_ID) + '"' +
+          (a.Next_Action_Done ? ' checked' : '') + (canTouch ? '' : ' disabled') + '>' +
+        '<span>สิ่งที่ต้องทำต่อ: ' + App.esc(a.Next_Action) +
+          (a.Next_Action_Date ? ' (ภายใน ' + App.esc(App.fmtDate(a.Next_Action_Date)) + ')' : '') +
+          (overdue ? ' — เลยกำหนดแล้ว' : '') + '</span>' +
+      '</label></div>';
+  }
+
+  /* ----------------------------------------- Excel Helper for Activity Tab */
+
+  var ACT_EXCEL_COLUMNS = [
+    { key: 'Case_ID', label: 'รหัสงาน* (Case_ID)', req: true },
+    { key: 'Activity_Date', label: 'วันที่ทำกิจกรรม (YYYY-MM-DD)', req: false },
+    { key: 'Activity_Type', label: 'ประเภทกิจกรรม*', req: true },
+    { key: 'Channel', label: 'ช่องทาง', req: false },
+    { key: 'Vendor_Query', label: 'ผู้ขาย* (ชื่อบริษัท หรือ เลขผู้เสียภาษี)', req: true },
+    { key: 'Activity_Description', label: 'รายละเอียดกิจกรรม*', req: true },
+    { key: 'Next_Action', label: 'สิ่งที่ต้องทำต่อ', req: false },
+    { key: 'Next_Action_Date', label: 'ภายในวันที่ (YYYY-MM-DD)', req: false },
+    { key: 'Attachment_URL', label: 'ลิงก์ไฟล์แนบ', req: false }
+  ];
+
+  function ensureExcelJS(callback) {
+    if (typeof ExcelJS !== 'undefined') {
+      callback();
+      return;
+    }
+    var existing = document.querySelector('script[data-exceljs]');
+    if (existing) {
+      existing.addEventListener('load', callback);
+      return;
+    }
+    App.toast('กำลังเตรียมตัวสร้าง Dropdown ใน Excel…', 'info');
+    var s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js';
+    s.setAttribute('data-exceljs', '1');
+    s.onload = callback;
+    s.onerror = function () {
+      App.toast('โหลดโมดูล ExcelJS ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่', 'bad');
+    };
+    document.head.appendChild(s);
+  }
+
+  function downloadActivityExcelTemplate(caseId) {
+    ensureExcelJS(function () {
+      ensureVendorsCached().then(function (vendorList) {
+        buildActivityExcel(caseId, vendorList || []);
+      });
+    });
+  }
+
+  function buildActivityExcel(caseId, vendorList) {
+    var lists = App.state.lists || {};
+    var actTypes = lists.ACTIVITY_TYPE || [];
+    var channels = lists.CHANNEL || [];
+    var todayStr = new Date().toISOString().slice(0, 10);
+
+    var wb = new ExcelJS.Workbook();
+    var wsForm = wb.addWorksheet('บันทึกกิจกรรม_Activity', {
+      views: [{ state: 'frozen', ySplit: 1 }]
+    });
+
+    wsForm.addRow(ACT_EXCEL_COLUMNS.map(function (c) { return c.label; }));
+    wsForm.getRow(1).height = 38;
+
+    var widths = [22, 28, 26, 16, 36, 46, 28, 22, 32];
+    widths.forEach(function (w, i) { wsForm.getColumn(i + 1).width = w; });
+
+    var thinBorder = {
+      top: { style: 'thin', color: { argb: 'FFD9D9D9' } },
+      bottom: { style: 'thin', color: { argb: 'FFD9D9D9' } },
+      left: { style: 'thin', color: { argb: 'FFD9D9D9' } },
+      right: { style: 'thin', color: { argb: 'FFD9D9D9' } }
+    };
+
+    for (var c = 0; c < ACT_EXCEL_COLUMNS.length; c++) {
+      var colDef = ACT_EXCEL_COLUMNS[c];
+      var cell = wsForm.getRow(1).getCell(c + 1);
+      cell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: colDef.req ? 'FF2E6B4E' : 'FF52856D' }
+      };
+      cell.font = { name: 'Sarabun', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.alignment = { horizontal: 'center', vertical: 'center', wrapText: true };
+      cell.border = thinBorder;
+    }
+
+    // ชีตที่ 2: คู่มือรหัสตัวเลือก
+    var wsRef = wb.addWorksheet('คู่มือรหัสตัวเลือก', {
+      views: [{ state: 'frozen', ySplit: 1 }]
+    });
+    wsRef.addRow(['หมวดหมู่', 'รหัส (Code)', 'ชื่อเรียก (Label)']);
+    wsRef.getRow(1).height = 30;
+    [34, 24, 36].forEach(function (w, idx) { wsRef.getColumn(idx + 1).width = w; });
+
+    var refEntries = [];
+    actTypes.forEach(function (a) { refEntries.push(['ประเภทกิจกรรม (Activity_Type)', a.code, a.label]); });
+    channels.forEach(function (ch) { refEntries.push(['ช่องทาง (Channel)', ch.code, ch.label]); });
+    refEntries.forEach(function (rowArr) { wsRef.addRow(rowArr); });
+
+    for (var rc = 1; rc <= 3; rc++) {
+      var rhCell = wsRef.getRow(1).getCell(rc);
+      rhCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2E6B4E' } };
+      rhCell.font = { name: 'Sarabun', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+      rhCell.alignment = { horizontal: 'center', vertical: 'center' };
+      rhCell.border = thinBorder;
+    }
+    for (var rr = 2; rr <= refEntries.length + 1; rr++) {
+      var isEven = rr % 2 === 0;
+      for (var cc = 1; cc <= 3; cc++) {
+        var rCell = wsRef.getRow(rr).getCell(cc);
+        rCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: isEven ? 'FFF8FAFC' : 'FFFFFFFF' } };
+        rCell.font = { name: 'Sarabun', size: 11, bold: cc === 2, color: { argb: cc === 2 ? 'FF2E6B4E' : 'FF000000' } };
+        rCell.alignment = { horizontal: cc === 2 ? 'center' : 'left', vertical: 'center' };
+        rCell.border = thinBorder;
+      }
+    }
+
+    // ชีตที่ 3 (ซ่อนไว้): _DropdownData
+    var wsLists = wb.addWorksheet('_DropdownData', { state: 'hidden' });
+    function writeListColumn(colIdx, headerName, arr) {
+      wsLists.getCell(1, colIdx).value = headerName;
+      arr.forEach(function (val, i) { wsLists.getCell(i + 2, colIdx).value = val; });
+      var colLetter = wsLists.getColumn(colIdx).letter;
+      var endRow = Math.max(2, arr.length + 1);
+      return '_DropdownData!$' + colLetter + '$2:$' + colLetter + '$' + endRow;
+    }
+
+    var actLabels = actTypes.map(function (x) { return x.label || x.code; });
+    var chCodes = channels.map(function (x) { return x.code; });
+    var vNames = vendorList.map(function (v) { return String(v.label || '').trim(); }).filter(Boolean);
+
+    var actFormula = actLabels.length ? writeListColumn(1, 'ACTIVITY_TYPE', actLabels) : null;
+    var chFormula = chCodes.length ? writeListColumn(2, 'CHANNEL', chCodes) : null;
+    var vFormula = vNames.length ? writeListColumn(3, 'VENDORS', vNames) : null;
+
+    var MAX_ROWS = 200;
+    for (var r = 2; r <= MAX_ROWS; r++) {
+      var rowObj = wsForm.getRow(r);
+      rowObj.font = { name: 'Sarabun', size: 11 };
+
+      if (caseId && r <= 20) {
+        rowObj.getCell(1).value = caseId;
+        rowObj.getCell(1).alignment = { horizontal: 'center', vertical: 'center' };
+      }
+
+      if (actFormula) {
+        rowObj.getCell(3).dataValidation = {
+          type: 'list', allowBlank: true, formulae: [actFormula],
+          showErrorMessage: true, errorTitle: 'ประเภทกิจกรรมไม่ถูกต้อง',
+          error: 'กรุณาเลือกประเภทกิจกรรมจากรายการใน Dropdown'
+        };
+      }
+      if (chFormula) {
+        rowObj.getCell(4).dataValidation = {
+          type: 'list', allowBlank: true, formulae: [chFormula],
+          showErrorMessage: true, errorTitle: 'ช่องทางไม่ถูกต้อง',
+          error: 'กรุณาเลือกช่องทางจากรายการใน Dropdown'
+        };
+      }
+      if (vFormula) {
+        rowObj.getCell(5).dataValidation = {
+          type: 'list', allowBlank: true, formulae: [vFormula],
+          showErrorMessage: false
+        };
+      }
+    }
+
+    wb.xlsx.writeBuffer().then(function (buffer) {
+      var blob = new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'Template_Import_Activities_' + (caseId || 'Case') + '_' + todayStr + '.xlsx';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      App.toast('ดาวน์โหลดฟอร์ม Excel (รหัสงาน ' + caseId + ') แล้ว', 'ok');
+    }).catch(function (err) {
+      App.toast('สร้างไฟล์ Excel ไม่สำเร็จ: ' + err.message, 'bad');
+    });
+  }
+
+  function resolveCode(listName, rawVal) {
+    var val = String(rawVal || '').trim();
+    if (!val) return '';
+    var items = (App.state.lists && App.state.lists[listName]) || [];
+    var lower = val.toLowerCase();
+    for (var i = 0; i < items.length; i++) {
+      if (String(items[i].code).toLowerCase() === lower || String(items[i].label).toLowerCase() === lower) {
+        return items[i].code;
+      }
+    }
+    return val;
+  }
+
+  function matchVendorFromCache(query) {
+    var q = String(query || '').trim();
+    if (!q) return { id: '', name: '' };
+    var list = App.state._vendorListCache || [];
+    var lower = q.toLowerCase();
+    var digits = q.replace(/\D/g, '');
+
+    for (var i = 0; i < list.length; i++) {
+      var v = list[i];
+      if (String(v.id || '').toLowerCase() === lower) return { id: v.id, name: v.label };
+      if (String(v.label || '').trim().toLowerCase() === lower) return { id: v.id, name: v.label };
+      if (digits && String(v.hint || '').replace(/\D/g, '') === digits) return { id: v.id, name: v.label };
+    }
+    for (var j = 0; j < list.length; j++) {
+      var v2 = list[j];
+      if (String(v2.label || '').toLowerCase().indexOf(lower) !== -1) return { id: v2.id, name: v2.label };
+    }
+    return { id: '', name: '' };
+  }
+
+  function normDate(val) {
+    if (val === null || val === undefined || val === '') return '';
+    if (val instanceof Date && !isNaN(val.getTime())) return val.toISOString().slice(0, 10);
+    if (typeof val === 'number' && val > 20000 && val < 90000) {
+      var d = new Date(Math.floor(val - 25569) * 86400 * 1000);
+      if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+    }
+    var s = String(val).trim();
+    var m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+    if (m) {
+      var y = Number(m[3]);
+      if (y > 2400) y -= 543;
+      return y + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+    }
+    return s;
+  }
+
+  function normDateTime(val) {
+    if (val === null || val === undefined || val === '') return '';
+    if (val instanceof Date && !isNaN(val.getTime())) {
+      var pad = function (n) { return ('0' + n).slice(-2); };
+      return val.getFullYear() + '-' + pad(val.getMonth() + 1) + '-' + pad(val.getDate()) +
+        ' ' + pad(val.getHours()) + ':' + pad(val.getMinutes());
+    }
+    if (typeof val === 'number' && val > 20000 && val < 90000) {
+      var d = new Date(Math.round((val - 25569) * 86400 * 1000));
+      if (!isNaN(d.getTime())) return d.toISOString().slice(0, 16).replace('T', ' ');
+    }
+    var s = String(val).trim();
+    var m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:\s+(\d{1,2}:\d{2}))?$/);
+    if (m) {
+      var y = Number(m[3]);
+      if (y > 2400) y -= 543;
+      var dp = y + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+      return m[4] ? (dp + ' ' + ('0' + m[4]).slice(-5)) : dp;
+    }
+    return s;
+  }
+
+  function parseActivityExcelRows(rawRows, expectedCaseId) {
+    var lists = App.state.lists || {};
+    var validActTypes = (lists.ACTIVITY_TYPE || []).map(function (x) { return x.code; });
+    var validChannels = (lists.CHANNEL || []).map(function (x) { return x.code; });
+    var vendorsLoaded = Array.isArray(App.state._vendorListCache) && App.state._vendorListCache.length > 0;
+    var expectedUpper = String(expectedCaseId || '').trim().toUpperCase();
+
+    var results = [];
+    rawRows.forEach(function (r, idx) {
+      var excelRowNum = idx + 2;
+      var getCol = function (colIdx) {
+        var colDef = ACT_EXCEL_COLUMNS[colIdx];
+        if (!colDef) return '';
+        if (r[colDef.key] !== undefined) return r[colDef.key];
+        if (r[colDef.label] !== undefined) return r[colDef.label];
+        var keys = Object.keys(r);
+        return keys[colIdx] !== undefined ? r[keys[colIdx]] : '';
+      };
+
+      var caseId = String(getCol(0) || '').trim().toUpperCase();
+      var actDate = normDateTime(getCol(1));
+      var actType = resolveCode('ACTIVITY_TYPE', getCol(2));
+      var channel = resolveCode('CHANNEL', getCol(3));
+      var vendorQuery = String(getCol(4) || '').trim();
+      var actDesc = String(getCol(5) || '').trim();
+      var nextAction = String(getCol(6) || '').trim();
+      var nextActionDate = normDate(getCol(7));
+      var attachmentUrl = String(getCol(8) || '').trim();
+
+      var hasOtherFields = !!(actDate || actType || channel || vendorQuery || actDesc || nextAction || nextActionDate || attachmentUrl);
+
+      // แถวที่ว่างสนิททุกช่องให้ข้ามไป
+      if (!caseId && !hasOtherFields) {
+        return;
+      }
+
+      // แถวตัวอย่างที่เติมรหัสงานปัจจุบันไว้ให้อัตโนมัติแต่ยังไม่กรอกข้อมูลใดๆ เลยให้ข้ามไป
+      if (caseId === expectedUpper && !hasOtherFields) {
+        return;
+      }
+
+      var errors = [];
+      if (!caseId) {
+        errors.push('ขาดรหัสงาน (Case_ID)');
+      } else if (!/^SRC-\d{4}-\d{4}$/.test(caseId)) {
+        errors.push('รูปแบบรหัสงานไม่ถูกต้อง (' + caseId + ')');
+      } else if (expectedUpper && caseId !== expectedUpper) {
+        errors.push('รหัสงานไม่ตรงกับงานปัจจุบัน (ต้องเป็น ' + expectedUpper + ')');
+      }
+
+      if (!actType) {
+        errors.push('ขาดประเภทกิจกรรม');
+      } else if (validActTypes.length > 0 && validActTypes.indexOf(actType) === -1) {
+        errors.push('ประเภทกิจกรรมไม่ถูกต้อง (' + actType + ')');
+      }
+
+      if (channel && validChannels.length > 0 && validChannels.indexOf(channel) === -1) {
+        errors.push('ช่องทางไม่ถูกต้อง (' + channel + ')');
+      }
+
+      var resolvedVendor = { id: '', name: '' };
+      if (!vendorQuery) {
+        errors.push('ขาดชื่อ/เลขผู้เสียภาษีผู้ขาย');
+      } else if (vendorsLoaded) {
+        resolvedVendor = matchVendorFromCache(vendorQuery);
+        if (!resolvedVendor.id) {
+          errors.push('ไม่พบผู้ขาย "' + vendorQuery + '" ในระบบ');
+        }
+      }
+
+      if (!actDesc) errors.push('ขาดรายละเอียดกิจกรรม');
+      if (nextActionDate && !/^\d{4}-\d{2}-\d{2}$/.test(nextActionDate)) {
+        errors.push('ภายในวันที่ไม่ถูกต้อง');
+      }
+
+      results.push({
+        _excelRow: excelRowNum,
+        _errors: errors,
+        _vendorDisplay: resolvedVendor.name || vendorQuery,
+        payload: {
+          _excelRow: excelRowNum,
+          Case_ID: caseId,
+          Activity_Date: actDate,
+          Activity_Type: actType,
+          Channel: channel,
+          Vendor_ID: resolvedVendor.id,
+          Vendor_Query: vendorQuery,
+          Activity_Description: actDesc,
+          Next_Action: nextAction,
+          Next_Action_Date: nextActionDate,
+          Attachment_URL: attachmentUrl
+        }
+      });
+    });
+
+    return results;
+  }
+
+  /* --------------------------------------------------- Activity Modal Form */
+
+  function openForm(ctx, activity) {
+    var a = activity || {};
+    var isEdit = !!activity;
+    var store = isEdit ? null : App.draft('activity', ctx.caseId);
+    var submitting = false;
+    var activeMode = 'form'; // 'form' | 'excel'
+    var parsedExcelRows = [];
+    var fpDateTimeInstance = null;
+    var fpNextDateInstance = null;
+
+    ensureVendorsCached();
+
+    var calendarIconSvg =
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>' +
+        '<line x1="16" y1="2" x2="16" y2="6"></line>' +
+        '<line x1="8" y1="2" x2="8" y2="6"></line>' +
+        '<line x1="3" y1="10" x2="21" y2="10"></line>' +
+      '</svg>';
+
+    var clearIconSvg =
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<line x1="18" y1="6" x2="6" y2="18"></line>' +
+        '<line x1="6" y1="6" x2="18" y2="18"></line>' +
+      '</svg>';
+
+    var singleFormHtml = '<div class="grid two">' +
+      App.caseForm.field('Activity_Date', 'วันและเวลาที่ทำจริง',
+        '<div class="fp-wrap" id="actDateFpWrap">' +
+          '<input type="text" id="Activity_Date" name="Activity_Date" data-input required placeholder="เลือกวันและเวลา" value="' +
+          App.esc(toDisplayDateTime(a.Activity_Date)) + '">' +
+          '<div class="fp-actions">' +
+            '<span class="fp-icon" title="เปิดปฏิทิน" data-toggle>' + calendarIconSvg + '</span>' +
+          '</div>' +
+        '</div>', true) +
+      App.caseForm.field('Activity_Type', 'ประเภทกิจกรรม',
+        '<select name="Activity_Type" required>' +
+        App.optionsFor('ACTIVITY_TYPE', a.Activity_Type, 'M1') + '</select>', true) +
+      App.caseForm.field('Channel', 'ช่องทาง',
+        '<select name="Channel">' + App.optionsFor('CHANNEL', a.Channel) + '</select>') +
+      App.caseForm.field('Vendor_ID__input', 'เกี่ยวกับผู้ขาย',
+        App.combobox.html({
+          name: 'Vendor_ID',
+          placeholder: 'พิมพ์ชื่อผู้ขาย หรือเลขผู้เสียภาษี',
+          text: a.Vendor_ID ? (ctx.vendorNames[a.Vendor_ID] || a.Vendor_ID) : '',
+          value: a.Vendor_ID || ''
+        }), true) +
+      '<div class="field span-all"><label>รายละเอียดกิจกรรม <span class="req">*</span></label>' +
+        '<textarea name="Activity_Description" required maxlength="2000">' +
+        App.esc(a.Activity_Description || '') + '</textarea></div>' +
+      App.caseForm.field('Next_Action', 'สิ่งที่ต้องทำต่อ',
+        '<input type="text" name="Next_Action" maxlength="1000" value="' + App.esc(a.Next_Action || '') + '">') +
+      App.caseForm.field('Next_Action_Date', 'ภายในวันที่ (ถ้ามี)',
+        '<div class="fp-wrap has-clear" id="nextDateFpWrap">' +
+          '<input type="text" id="Next_Action_Date" name="Next_Action_Date" data-input placeholder="dd/mm/yyyy" value="' +
+          App.esc(toDisplayDate(a.Next_Action_Date)) + '">' +
+          '<div class="fp-actions">' +
+            '<span class="fp-icon" title="ล้างวันที่" data-clear>' + clearIconSvg + '</span>' +
+            '<span class="fp-icon" title="เปิดปฏิทิน" data-toggle>' + calendarIconSvg + '</span>' +
+          '</div>' +
+        '</div>') +
+      App.caseForm.field('Attachment_URL', 'ลิงก์ไฟล์แนบ (ถ้ามี)',
+        '<input type="url" name="Attachment_URL" value="' + App.esc(a.Attachment_URL || '') + '">') +
+      '</div>';
+
+    var modalBodyHtml = isEdit ? singleFormHtml : (
+      '<div class="tabs" role="tablist" style="margin:-20px -20px 18px -20px;padding:0 20px">' +
+        '<button type="button" role="tab" data-actmode="form" aria-selected="true">กรอกฟอร์มปกติ</button>' +
+        '<button type="button" role="tab" data-actmode="excel" aria-selected="false">นำเข้าจาก Excel (.xlsx)</button>' +
+      '</div>' +
+      '<div id="actPaneForm">' + singleFormHtml + '</div>' +
+      '<div id="actPaneExcel" hidden>' +
+        '<div class="card" style="background:var(--surface-alt);margin-bottom:14px">' +
+          '<div class="card-body" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
+            '<div>' +
+              '<strong>ขั้นตอนที่ 1: ดาวน์โหลดไฟล์ฟอร์มบันทึกกิจกรรม (.xlsx)</strong>' +
+              '<div class="faint">ดาวน์โหลดไฟล์ต้นแบบเพื่อกรอกข้อมูลกิจกรรมหลายรายการของงาน <strong>' + App.esc(ctx.caseId) + '</strong> จากนั้นอัปโหลดกลับเพื่อนำเข้าข้อมูลพร้อมกัน</div>' +
+            '</div>' +
+            '<button type="button" id="dlActExcelTplBtn">ดาวน์โหลดฟอร์ม Activity</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="field">' +
+          '<label><strong>ขั้นตอนที่ 2: เลือกไฟล์ Excel (.xlsx / .xls) ที่กรอกข้อมูลแล้ว</strong></label>' +
+          '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+            '<input type="file" id="actExcelFileInput" accept=".xlsx,.xls" hidden>' +
+            '<button type="button" id="pickActExcelBtn">เลือกไฟล์ Excel</button>' +
+            '<span id="actExcelFileName" class="faint" style="word-break:break-all">ยังไม่ได้เลือกไฟล์</span>' +
+          '</div>' +
+        '</div>' +
+        '<div id="actExcelPreviewHost"></div>' +
+      '</div>'
+    );
+
+    var dialog = App.modal({
+      title: isEdit ? 'แก้ไขกิจกรรม' : 'บันทึกกิจกรรม',
+      submitLabel: 'บันทึก',
+      wide: true,
+      body: modalBodyHtml,
+      onSubmit: function (form, close) {
+        if (submitting) return;
+        var submitBtn = form.querySelector('button[type="submit"]');
+
+        // โหมด Import หลายกิจกรรมจาก Excel
+        if (!isEdit && activeMode === 'excel') {
+          var validPayloads = parsedExcelRows
+            .filter(function (r) { return r._errors.length === 0; })
+            .map(function (r) { return r.payload; });
+
+          if (validPayloads.length === 0) return;
+          submitting = true;
+          var origExcelText = submitBtn ? submitBtn.textContent : 'นำเข้าข้อมูล';
+          if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'กำลังบันทึก ' + validPayloads.length + ' รายการ…';
+          }
+
+          App.api('api_saveActivitiesBulk', validPayloads).then(function (res) {
+            var createdList = res.created || [];
+            close();
+            App.toast('บันทึกกิจกรรมสำเร็จ ' + createdList.length + ' รายการ', 'ok');
+            if (res.errors && res.errors.length) {
+              var errMsgs = res.errors.map(function (e) { return 'แถวที่ ' + e.row + ': ' + e.message; });
+              App.showWarnings(errMsgs);
+            }
+            var belongsToCurrent = createdList.filter(function (rec) {
+              return rec.Case_ID === ctx.caseId;
+            });
+            if (belongsToCurrent.length > 0 && ctx.bundle) {
+              belongsToCurrent.forEach(function (rec) {
+                ctx.bundle.activities.unshift(rec);
+                if (rec.Vendor_ID && !ctx.bundle.vendorNames[rec.Vendor_ID]) {
+                  var cv = (App.state._vendorListCache || []).filter(function (v) { return v.id === rec.Vendor_ID; })[0];
+                  if (cv) ctx.bundle.vendorNames[rec.Vendor_ID] = cv.label;
+                }
+              });
+              ctx.bundle.activities.sort(function (x, y) {
+                return new Date(y.Activity_Date).getTime() - new Date(x.Activity_Date).getTime();
+              });
+              ctx.updateLocalCase(null, null);
+            } else {
+              ctx.refresh();
+            }
+          }).catch(function (err) {
+            submitting = false;
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = origExcelText;
+            }
+            App.showError(err);
+          });
+          return;
+        }
+
+        // โหมดกรอกฟอร์มปกติ (1 รายการ)
+        if (!form.Vendor_ID.value) {
+          App.toast('กรุณาเลือกผู้ขายจากรายการ', 'bad');
+          var box = form.querySelector('#Vendor_ID__input');
+          if (box) box.focus();
+          return;
+        }
+        submitting = true;
+        var origText = submitBtn ? submitBtn.textContent : 'บันทึก';
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = 'กำลังบันทึก…';
+        }
+
+        var parsedActDate = parseDisplayDateTime(form.Activity_Date.value, fpDateTimeInstance);
+        var parsedNextDate = parseDisplayDateOnly(form.Next_Action_Date.value, fpNextDateInstance);
+        var vendorLabel = (form.querySelector('#Vendor_ID__input') || {}).value || '';
+        var payload = {
+          Activity_Date: parsedActDate ? parsedActDate.toISOString() : '',
+          Activity_Type: form.Activity_Type.value,
+          Channel: form.Channel.value,
+          Vendor_ID: form.Vendor_ID.value,
+          Activity_Description: form.Activity_Description.value.trim(),
+          Next_Action: form.Next_Action.value.trim(),
+          Next_Action_Date: parsedNextDate,
+          Attachment_URL: form.Attachment_URL.value.trim()
+        };
+        if (activity) payload.Activity_ID = activity.Activity_ID;
+
+        App.api('api_saveActivity', ctx.caseId, payload, activity ? activity.Version : null)
+          .then(function (result) {
+            if (store) setTimeout(function () { store.clear(); }, 300);
+            if (result && result.activity && result.activity.Vendor_ID && vendorLabel && ctx.bundle) {
+              ctx.bundle.vendorNames[result.activity.Vendor_ID] = vendorLabel;
+            }
+            close();
+            App.toast('บันทึกกิจกรรมแล้ว', 'ok');
+            if (result && result.activity) {
+              applyLocalActivity(ctx, result.activity, false, result.rules);
+            } else {
+              ctx.refresh();
+            }
+          }).catch(function (err) {
+            submitting = false;
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = origText;
+            }
+            App.showError(err);
+          });
+      },
+      onOpen: function (form) {
+        ensureFlatpickr(function () {
+          if (typeof flatpickr === 'undefined') return;
+          var fpWrap = form.querySelector('#actDateFpWrap');
+          if (fpWrap) {
+            fpDateTimeInstance = flatpickr(fpWrap, {
+              wrap: true,
+              enableTime: true,
+              time_24hr: true,
+              dateFormat: 'd/m/Y H:i',
+              defaultDate: a.Activity_Date ? new Date(a.Activity_Date) : new Date()
+            });
+          }
+          var nextWrap = form.querySelector('#nextDateFpWrap');
+          if (nextWrap) {
+            fpNextDateInstance = flatpickr(nextWrap, {
+              wrap: true,
+              enableTime: false,
+              dateFormat: 'd/m/Y',
+              defaultDate: a.Next_Action_Date ? App.toInputDate(a.Next_Action_Date) : null
+            });
+          }
+        });
+
+        App.combobox.wire(form, {
+          name: 'Vendor_ID',
+          search: searchVendors,
+          emptyText: 'ไม่พบผู้ขายรายนี้ในทะเบียน — เพิ่มได้ที่เมนู "ผู้ขาย" แล้วกลับมาเลือกอีกครั้ง'
+        });
+        wireActivityHint(form);
+
+        if (!isEdit) {
+          var submitBtn = form.querySelector('button[type="submit"]');
+          var paneForm = form.querySelector('#actPaneForm');
+          var paneExcel = form.querySelector('#actPaneExcel');
+
+          function setSingleFormRequired(enabled) {
+            paneForm.querySelectorAll('[name]').forEach(function (el) {
+              if (enabled) {
+                if (el.dataset.wasReq === '1') el.setAttribute('required', 'required');
+              } else {
+                if (el.hasAttribute('required')) {
+                  el.dataset.wasReq = '1';
+                  el.removeAttribute('required');
+                }
+              }
+            });
+          }
+
+          form.querySelectorAll('[data-actmode]').forEach(function (tabBtn) {
+            tabBtn.onclick = function () {
+              if (submitting) return;
+              activeMode = tabBtn.dataset.actmode;
+              form.querySelectorAll('[data-actmode]').forEach(function (b) {
+                b.setAttribute('aria-selected', b.dataset.actmode === activeMode ? 'true' : 'false');
+              });
+
+              if (activeMode === 'form') {
+                paneForm.hidden = false;
+                paneExcel.hidden = true;
+                setSingleFormRequired(true);
+                if (submitBtn) {
+                  submitBtn.disabled = false;
+                  submitBtn.textContent = 'บันทึก';
+                }
+              } else {
+                paneForm.hidden = true;
+                paneExcel.hidden = false;
+                setSingleFormRequired(false);
+                var validCount = parsedExcelRows.filter(function (r) { return r._errors.length === 0; }).length;
+                if (submitBtn) {
+                  submitBtn.disabled = validCount === 0;
+                  submitBtn.textContent = validCount > 0 ? ('นำเข้า ' + validCount + ' กิจกรรม') : 'นำเข้าข้อมูล';
+                }
+              }
+            };
+          });
+
+          form.querySelector('#dlActExcelTplBtn').onclick = function () {
+            downloadActivityExcelTemplate(ctx.caseId);
+          };
+
+          form.querySelector('#pickActExcelBtn').onclick = function () {
+            form.querySelector('#actExcelFileInput').click();
+          };
+
+          form.querySelector('#actExcelFileInput').onchange = function (e) {
+            var file = e.target.files && e.target.files[0];
+            var fileNameEl = form.querySelector('#actExcelFileName');
+            if (fileNameEl) {
+              fileNameEl.textContent = file ? file.name : 'ยังไม่ได้เลือกไฟล์';
+              fileNameEl.style.color = file ? 'var(--text)' : '';
+              fileNameEl.style.fontWeight = file ? '500' : '';
+            }
+            var previewHost = form.querySelector('#actExcelPreviewHost');
+            parsedExcelRows = [];
+            if (submitBtn && activeMode === 'excel') {
+              submitBtn.disabled = true;
+              submitBtn.textContent = 'นำเข้าข้อมูล';
+            }
+            if (!file) {
+              previewHost.innerHTML = '';
+              return;
+            }
+            if (typeof XLSX === 'undefined') {
+              previewHost.innerHTML = '<div class="alert error">ไม่พบไลบรารีอ่านไฟล์ Excel กรุณารีเฟรชหน้าเว็บ</div>';
+              return;
+            }
+
+            ensureVendorsCached().then(function () {
+              var reader = new FileReader();
+              reader.onload = function (ev) {
+                try {
+                  var wb = XLSX.read(ev.target.result, { type: 'array', cellDates: true });
+                  var firstSheet = wb.Sheets[wb.SheetNames[0]];
+                  var jsonRows = XLSX.utils.sheet_to_json(firstSheet, { defval: '' });
+                  parsedExcelRows = parseActivityExcelRows(jsonRows, ctx.caseId);
+
+                  if (parsedExcelRows.length === 0) {
+                    previewHost.innerHTML = '<div class="alert warn">ไม่พบข้อมูลรายการกิจกรรมในชีตแรกของไฟล์นี้</div>';
+                    return;
+                  }
+
+                  var validCount = parsedExcelRows.filter(function (r) { return r._errors.length === 0; }).length;
+                  var badCount = parsedExcelRows.length - validCount;
+
+                  var summaryHtml =
+                    '<div class="alert ' + (badCount > 0 ? 'warn' : 'info') + '">' +
+                      'พบทั้งหมด <strong>' + parsedExcelRows.length + '</strong> กิจกรรม ' +
+                      '(พร้อมนำเข้า <strong>' + validCount + '</strong> รายการ' +
+                      (badCount > 0 ? ', ข้อมูลไม่สมบูรณ์ <strong>' + badCount + '</strong> รายการ — ระบบจะข้ามแถวสีแดง' : '') +
+                      ')' +
+                    '</div>';
+
+                  var rowsHtml = parsedExcelRows.map(function (r) {
+                    var p = r.payload;
+                    var isBad = r._errors.length > 0;
+                    return '<tr class="' + (isBad ? 'bad-row' : '') + '">' +
+                      '<td class="nowrap">' + r._excelRow + '</td>' +
+                      '<td class="nowrap"><strong>' + App.esc(p.Case_ID || '—') + '</strong></td>' +
+                      '<td class="nowrap">' + App.esc(p.Activity_Date || 'ปัจจุบัน') + '</td>' +
+                      '<td class="nowrap">' + App.esc(p.Activity_Type || '—') +
+                        (p.Channel ? '<div class="faint">' + App.esc(p.Channel) + '</div>' : '') + '</td>' +
+                      '<td>' + App.esc(r._vendorDisplay || '—') + '</td>' +
+                      '<td>' + App.esc(p.Activity_Description || '—') +
+                        (p.Next_Action ? '<div class="faint">ต่อ: ' + App.esc(p.Next_Action) + '</div>' : '') + '</td>' +
+                      '<td>' + (isBad
+                        ? '<span class="badge bad">ไม่ผ่าน</span> <span class="faint">' + App.esc(r._errors.join(', ')) + '</span>'
+                        : '<span class="badge ok">พร้อมนำเข้า</span>') + '</td>' +
+                    '</tr>';
+                  }).join('');
+
+                  previewHost.innerHTML = summaryHtml +
+                    '<div class="table-wrap" style="max-height:280px;overflow-y:auto">' +
+                      '<table><thead><tr>' +
+                        '<th>แถว</th><th>รหัสงาน</th><th>วันที่</th><th>ประเภท / ช่องทาง</th>' +
+                        '<th>ผู้ขาย</th><th>รายละเอียดกิจกรรม</th><th>สถานะตรวจสอบ</th>' +
+                      '</tr></thead><tbody>' + rowsHtml + '</tbody></table>' +
+                    '</div>';
+
+                  if (submitBtn && activeMode === 'excel' && validCount > 0) {
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = 'นำเข้า ' + validCount + ' กิจกรรม';
+                  }
+                } catch (err) {
+                  previewHost.innerHTML = '<div class="alert error">อ่านไฟล์ Excel ไม่สำเร็จ: ' + App.esc(err.message) + '</div>';
+                }
+              };
+              reader.readAsArrayBuffer(file);
+            });
+          };
+        }
+
+        if (!store) return;
+        store.watch(form);
+        store.restore(form).then(function (restored) {
+          if (restored) {
+            if (fpDateTimeInstance && form.Activity_Date.value) {
+              var restoredDate = parseDisplayDateTime(form.Activity_Date.value, null);
+              if (restoredDate) fpDateTimeInstance.setDate(restoredDate, false);
+            }
+            if (fpNextDateInstance && form.Next_Action_Date.value) {
+              var restoredNext = parseDisplayDateOnly(form.Next_Action_Date.value, null);
+              if (restoredNext) fpNextDateInstance.setDate(restoredNext, false);
+            }
+            App.toast('กู้ข้อมูลที่กรอกค้างไว้ให้แล้ว', 'ok');
+          }
+          dialog.markClean();
+        });
+      }
+    });
+    return dialog;
+  }
+
+  function wireActivityHint(form) {
+    var type = form.Activity_Type;
+    var box = form.Activity_Description;
+    if (!type || !box) return;
+
+    function apply() { box.placeholder = App.hintOf(type.value); }
+    type.addEventListener('change', apply);
+    apply();
+  }
+
+  function searchVendors(query) {
+    var q = String(query || '').trim().toLowerCase();
+
+    if (App.state._vendorListCache) {
+      var hits = App.state._vendorListCache.filter(function (v) {
+        if (!q) return true;
+        return v.label.toLowerCase().indexOf(q) !== -1 ||
+               (v.hint && v.hint.toLowerCase().indexOf(q) !== -1);
+      });
+
+      if (!q || hits.length > 0 || !App.state._vendorListTruncated) {
+        return Promise.resolve(hits);
+      }
+    }
+
+    if (!q) {
+      return ensureVendorsCached().then(function (cached) {
+        return cached || [];
+      });
+    }
+
+    return App.api('api_searchVendors', query).then(function (data) {
+      return (data.vendors || []).map(function (v) {
+        return { id: v.Vendor_ID, label: v.Vendor_Name, hint: v.Tax_ID || '' };
+      });
+    });
+  }
+
+  function toDisplayDateTime(iso) {
+    var d = iso ? new Date(iso) : new Date();
+    if (isNaN(d.getTime())) d = new Date();
+    var pad = function (n) { return n < 10 ? '0' + n : String(n); };
+    return pad(d.getDate()) + '/' + pad(d.getMonth() + 1) + '/' + d.getFullYear() +
+      ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function parseDisplayDateTime(str, fp) {
+    if (fp && fp.selectedDates && fp.selectedDates.length > 0) {
+      return fp.selectedDates[0];
+    }
+    var s = String(str || '').trim();
+    if (!s) return null;
+    var m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?$/);
+    if (m) {
+      return new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]), Number(m[4] || 0), Number(m[5] || 0));
+    }
+    var d = new Date(s);
+    return isNaN(d.getTime()) ? null : d;
+  }
+
+  function toDisplayDate(val) {
+    var ymd = App.toInputDate(val);
+    if (!ymd) return '';
+    var p = ymd.split('-');
+    return p.length === 3 ? (p[2] + '/' + p[1] + '/' + p[0]) : ymd;
+  }
+
+  function parseDisplayDateOnly(str, fp) {
+    var pad = function (n) { return n < 10 ? '0' + n : String(n); };
+    if (fp && fp.selectedDates && fp.selectedDates.length > 0) {
+      var d = fp.selectedDates[0];
+      return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    }
+    var s = String(str || '').trim();
+    if (!s) return '';
+    var m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (m) {
+      return m[3] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2);
+    }
+    return s;
+  }
+
+  function removeActivity(ctx, activity) {
+    App.askReason('ลบกิจกรรม', 'กิจกรรมจะถูกซ่อนจาก timeline แต่ยังคงอยู่ในประวัติการแก้ไข')
+      .then(function (reason) {
+        App.api('api_deleteRecord', 'Activities', activity.Activity_ID, activity.Version, reason)
+          .then(function () {
+            App.toast('ลบกิจกรรมแล้ว', 'ok');
+            applyLocalActivity(ctx, activity, true, null);
+          }).catch(App.showError);
+      });
+  }
+})();
+</script>

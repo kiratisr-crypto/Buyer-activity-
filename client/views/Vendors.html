@@ -1,0 +1,340 @@
+<script>
+/**
+ * Vendors — the vendor master: search, create and correct (SPEC §8.3).
+ *
+ * Contact details are personal data under PDPA; they are shown to buyers here
+ * because the work needs them, and never leave the app in a notification e-mail.
+ */
+(function () {
+
+  var STORAGE_KEY = 'PROC_VENDORS_FULL_V1';
+  var PAGE_LIMIT = 100; // วาดทีละ 100 แถวให้เบราว์เซอร์ลื่นไม่ค้าง (แต่ค้นหาจากข้อมูลทั้งหมด 100%)
+  var query = '';
+  var displayLimit = PAGE_LIMIT;
+  var allVendorsCache = null;
+  var fetchInFlight = null;
+
+  function readLocalStorage() {
+    try {
+      var raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.vendors)) {
+        return parsed.vendors;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function writeLocalStorage(vendors) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ ts: Date.now(), vendors: vendors }));
+    } catch (e) {}
+  }
+
+  function syncSharedCache(vendors) {
+    allVendorsCache = vendors;
+    App.state._vendorFullCache = vendors;
+    App.state._vendorListCache = vendors.map(function (v) {
+      return { id: v.Vendor_ID, label: v.Vendor_Name, hint: v.Tax_ID || '' };
+    });
+    App.state._vendorListTruncated = false;
+  }
+
+  function render(host) {
+    host.innerHTML =
+      '<div class="page-title"><h2>ผู้ขาย</h2><span class="spacer"></span>' +
+        (App.state.permissions.canCreateVendor
+          ? '<button type="button" class="primary" id="newVendorBtn">+ เพิ่มผู้ขายใหม่</button>' : '') +
+      '</div>' +
+      '<div class="card"><div class="card-body">' +
+        '<div class="filters">' +
+          '<div class="field" style="min-width:280px"><label for="vq">ค้นหา</label>' +
+            '<input type="search" id="vq" placeholder="ชื่อผู้ขาย / เลขผู้เสียภาษี / รหัส / หมวดสินค้า"></div>' +
+          '<button type="button" class="primary" id="searchBtn">ค้นหา</button>' +
+          '<span class="faint" id="vendorCountLabel" style="align-self:center;margin-left:8px"></span>' +
+        '</div>' +
+      '</div></div>' +
+      '<div class="card"><div class="card-body tight" id="vendorList"></div></div>';
+
+    var input = host.querySelector('#vq');
+    input.value = query;
+
+    // 1. พิมพ์ปุ๊บ กรองตารางขึ้นทันทีใน 0.00 วินาที
+    input.addEventListener('input', function () {
+      query = input.value;
+      displayLimit = PAGE_LIMIT;
+      applyLocalFilter(host);
+    });
+
+    // 2. กดปุ่ม "ค้นหา" หรือกด Enter
+    host.querySelector('#searchBtn').onclick = function () {
+      query = input.value.trim();
+      displayLimit = PAGE_LIMIT;
+      if (allVendorsCache) {
+        applyLocalFilter(host);
+      } else {
+        load(host, true);
+      }
+    };
+
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        host.querySelector('#searchBtn').click();
+      }
+    });
+
+    var create = host.querySelector('#newVendorBtn');
+    if (create) create.onclick = function () { openVendorForm(host, null); };
+
+    // เช็กข้อมูลในหน่วยความจำ หรือ localStorage ก่อน ถ้ามีให้แสดงทันทีใน 0.01 วินาที
+    if (!allVendorsCache) {
+      allVendorsCache = App.state._vendorFullCache || readLocalStorage();
+    }
+
+    if (allVendorsCache) {
+      syncSharedCache(allVendorsCache);
+      applyLocalFilter(host);
+      backgroundRefresh(host);
+    } else {
+      load(host, false);
+    }
+  }
+
+  function backgroundRefresh(host) {
+    if (fetchInFlight) return;
+    fetchInFlight = App.api('api_searchVendors', '').then(function (data) {
+      fetchInFlight = null;
+      var fresh = data.vendors || [];
+      writeLocalStorage(fresh);
+      syncSharedCache(fresh);
+      if (host && document.body.contains(host)) {
+        applyLocalFilter(host);
+      }
+    }).catch(function () {
+      fetchInFlight = null;
+    });
+  }
+
+  function applyLocalFilter(host) {
+    if (!allVendorsCache) {
+      load(host, false);
+      return;
+    }
+
+    var q = String(query || '').trim().toLowerCase();
+    var filtered = !q ? allVendorsCache : allVendorsCache.filter(function (v) {
+      return [v.Vendor_Name, v.Tax_ID, v.Vendor_No, v.Vendor_ID, v.Categories]
+        .some(function (field) { return String(field || '').toLowerCase().indexOf(q) !== -1; });
+    });
+
+    var countEl = host.querySelector('#vendorCountLabel');
+    if (countEl) {
+      countEl.textContent = 'ทั้งหมด ' + filtered.length.toLocaleString() + ' รายการ';
+    }
+
+    renderList(host, filtered);
+  }
+
+  function renderList(host, filteredVendors) {
+    var list = host.querySelector('#vendorList');
+    if (!list) return;
+
+    var visible = filteredVendors.slice(0, displayLimit);
+    var hasMore = filteredVendors.length > visible.length;
+
+    list.innerHTML = table(visible) +
+      (hasMore
+        ? '<div style="padding:12px;text-align:center;border-top:1px solid #eee">' +
+            '<button type="button" class="subtle" id="loadMoreVendorsBtn">แสดงเพิ่มเติม (' +
+              visible.length + ' / ' + filteredVendors.length + ')</button>' +
+          '</div>'
+        : '');
+
+    list.querySelectorAll('[data-edit]').forEach(function (b) {
+      b.onclick = function () { openVendorForm(host, findVendor(allVendorsCache || [], b.dataset.edit)); };
+    });
+
+    var moreBtn = list.querySelector('#loadMoreVendorsBtn');
+    if (moreBtn) {
+      moreBtn.onclick = function () {
+        displayLimit += PAGE_LIMIT;
+        renderList(host, filteredVendors);
+      };
+    }
+  }
+
+  function load(host, forceReload) {
+    if (!forceReload && allVendorsCache) {
+      applyLocalFilter(host);
+      return;
+    }
+
+    var list = host.querySelector('#vendorList');
+    list.innerHTML = '<div class="loading"><span class="spinner"></span> กำลังโหลดรายชื่อผู้ขาย…</div>';
+
+    if (fetchInFlight) {
+      fetchInFlight.then(function () { applyLocalFilter(host); });
+      return;
+    }
+
+    fetchInFlight = App.api('api_searchVendors', '').then(function (data) {
+      fetchInFlight = null;
+      var fresh = data.vendors || [];
+      writeLocalStorage(fresh);
+      syncSharedCache(fresh);
+      applyLocalFilter(host);
+    }).catch(function (error) {
+      fetchInFlight = null;
+      list.innerHTML = '<div class="alert error">' + App.esc(error.message) + '</div>';
+    });
+  }
+
+  function findVendor(vendors, id) {
+    return vendors.filter(function (v) { return v.Vendor_ID === id; })[0];
+  }
+
+  function upsertLocalVendor(host, savedVendor) {
+    if (!savedVendor || !allVendorsCache) return;
+    var idx = -1;
+    for (var i = 0; i < allVendorsCache.length; i++) {
+      if (allVendorsCache[i].Vendor_ID === savedVendor.Vendor_ID) {
+        idx = i;
+        break;
+      }
+    }
+
+    if (idx !== -1) {
+      allVendorsCache[idx] = savedVendor;
+    } else {
+      allVendorsCache.push(savedVendor);
+    }
+    allVendorsCache.sort(function (a, b) {
+      return String(a.Vendor_Name).localeCompare(String(b.Vendor_Name), 'th');
+    });
+
+    writeLocalStorage(allVendorsCache);
+    syncSharedCache(allVendorsCache);
+    applyLocalFilter(host);
+  }
+
+  function table(vendors) {
+    if (!vendors.length) return '<div class="empty">ไม่พบผู้ขายที่ตรงกับคำค้น</div>';
+    var rows = vendors.map(function (v) {
+      return '<tr>' +
+        '<td class="nowrap">' + App.esc(v.Vendor_ID) +
+          (v.Vendor_No ? '<div class="faint">ERP ' + App.esc(v.Vendor_No) + '</div>' : '') + '</td>' +
+        '<td>' + App.esc(v.Vendor_Name) +
+          (v.Categories ? '<div class="faint">' + App.esc(v.Categories) + '</div>' : '') + '</td>' +
+        '<td class="nowrap">' + App.esc(v.Tax_ID) + '</td>' +
+        '<td>' + App.esc(v.Contact_Name || '') +
+          (v.Contact_Phone ? '<div class="faint">' + App.esc(v.Contact_Phone) + '</div>' : '') + '</td>' +
+        '<td class="nowrap"><span class="badge ' + vendorStatusClass(v.Vendor_Status) + '">' +
+          App.esc(App.labelOf('VENDOR_STATUS', v.Vendor_Status)) + '</span></td>' +
+        '<td class="nowrap">' +
+          (App.state.permissions.canCreateVendor
+            ? '<button type="button" class="subtle small" data-edit="' + App.esc(v.Vendor_ID) + '">แก้ไข</button>'
+            : '') +
+        '</td></tr>';
+    }).join('');
+
+    return '<div class="table-wrap"><table><thead><tr>' +
+      '<th>รหัส</th><th>ชื่อผู้ขาย</th><th>เลขผู้เสียภาษี</th><th>ผู้ติดต่อ</th><th>สถานะ</th><th></th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  function vendorStatusClass(code) {
+    if (code === 'APPROVED') return 'ok';
+    if (code === 'BLACKLIST') return 'bad';
+    if (code === 'INACTIVE') return 'warn';
+    return 'info';
+  }
+
+  function openVendorForm(host, vendor) {
+    var v = vendor || {};
+    var isEdit = !!vendor;
+    var canSetStatus = App.state.permissions.canSetVendorApproval;
+
+    App.modal({
+      title: isEdit ? 'แก้ไขผู้ขาย ' + v.Vendor_ID : 'เพิ่มผู้ขายใหม่',
+      submitLabel: 'บันทึก',
+      wide: true,
+      body: '<div class="grid two">' +
+        App.caseForm.field('Vendor_Name', 'ชื่อผู้ขาย',
+          '<input type="text" name="Vendor_Name" required maxlength="250" value="' +
+          App.esc(v.Vendor_Name || '') + '">', true) +
+        App.caseForm.field('Tax_ID', 'เลขประจำตัวผู้เสียภาษี (13 หลัก)',
+          '<input type="text" name="Tax_ID" required maxlength="20" inputmode="numeric" value="' +
+          App.esc(v.Tax_ID || '') + '">', true) +
+        App.caseForm.field('Vendor_No', 'รหัสผู้ขายใน ERP (เติมภายหลังได้)',
+          '<input type="text" name="Vendor_No" maxlength="50" value="' + App.esc(v.Vendor_No || '') + '">') +
+        App.caseForm.field('Categories', 'หมวดสินค้า/บริการ (คั่นด้วยจุลภาค)',
+          '<input type="text" name="Categories" maxlength="500" value="' + App.esc(v.Categories || '') + '">') +
+        App.caseForm.field('Contact_Name', 'ชื่อผู้ติดต่อ',
+          '<input type="text" name="Contact_Name" maxlength="150" value="' + App.esc(v.Contact_Name || '') + '">') +
+        App.caseForm.field('Contact_Phone', 'เบอร์โทรศัพท์',
+          '<input type="text" name="Contact_Phone" maxlength="50" value="' + App.esc(v.Contact_Phone || '') + '">') +
+        App.caseForm.field('Contact_Email', 'อีเมล',
+          '<input type="email" name="Contact_Email" maxlength="150" value="' + App.esc(v.Contact_Email || '') + '">') +
+        (isEdit && canSetStatus
+          ? App.caseForm.field('Vendor_Status', 'สถานะผู้ขาย',
+            '<select name="Vendor_Status">' + App.optionsFor('VENDOR_STATUS', v.Vendor_Status, null, false) +
+            '</select>')
+          : '') +
+        '<div class="field span-all"><label>ที่อยู่</label>' +
+          '<textarea name="Address" maxlength="1000">' + App.esc(v.Address || '') + '</textarea></div>' +
+        '<div class="field span-all"><label>หมายเหตุ</label>' +
+          '<textarea name="Remark" maxlength="1000">' + App.esc(v.Remark || '') + '</textarea></div>' +
+        (isEdit
+          ? '<div class="field span-all"><label>เหตุผลในการแก้ไข</label>' +
+            '<input type="text" name="reason" maxlength="500"></div>'
+          : '') +
+        '</div>' +
+        '<p class="faint">ข้อมูลผู้ติดต่อเป็นข้อมูลส่วนบุคคล เก็บไว้เพื่อวัตถุประสงค์การจัดซื้อเท่านั้น ' +
+          'และจะไม่ถูกส่งออกในอีเมลแจ้งเตือน</p>',
+      onSubmit: function (form, close) {
+        var payload = {
+          Vendor_Name: form.Vendor_Name.value.trim(),
+          Tax_ID: form.Tax_ID.value.trim(),
+          Vendor_No: form.Vendor_No.value.trim(),
+          Categories: form.Categories.value.trim(),
+          Contact_Name: form.Contact_Name.value.trim(),
+          Contact_Phone: form.Contact_Phone.value.trim(),
+          Contact_Email: form.Contact_Email.value.trim(),
+          Address: form.Address.value.trim(),
+          Remark: form.Remark.value.trim()
+        };
+        if (isEdit && form.Vendor_Status) payload.Vendor_Status = form.Vendor_Status.value;
+
+        var call = isEdit
+          ? App.api('api_updateVendor', v.Vendor_ID, payload, v.Version, form.reason.value.trim())
+          : App.api('api_createVendor', payload);
+
+        call.then(function (result) {
+          close();
+          App.toast('บันทึกผู้ขายแล้ว', 'ok');
+          App.showWarnings(result.warnings);
+          if (result && result.vendor) {
+            upsertLocalVendor(host, result.vendor);
+          } else {
+            allVendorsCache = null;
+            App.state._vendorListCache = null;
+            App.state._vendorFullCache = null;
+            try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+            load(host, true);
+          }
+        }).catch(function (error) {
+          if (error.code === 'DUPLICATE' && error.details && error.details.existing) {
+            App.toast(error.message + ' (รหัส ' + error.details.existing.Vendor_ID + ')', 'bad');
+            return;
+          }
+          App.showError(error);
+        });
+      }
+    });
+  }
+
+  App.registerView({ id: 'vendors', label: 'ผู้ขาย', render: render });
+})();
+</script>
