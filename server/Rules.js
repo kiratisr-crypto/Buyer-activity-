@@ -47,20 +47,33 @@ var Rules = (function () {
   }
 
   /**
-   * A PR number identifies one purchase requisition in EPICOR, so two Cases
-   * claiming the same one means one of them is wrong. Blocking is the point:
-   * a warning here would let the mistake reach the month-end reconciliation.
+   * A PR number identifies one purchase requisition in EPICOR, but EPICOR
+   * numbers each buying company on its own, so the same number legitimately
+   * appears under two companies of the group. What must not repeat is the pair
+   * (PR number, company): two Cases claiming the same pair means one of them is
+   * wrong. Blocking is the point: a warning here would let the mistake reach
+   * the month-end reconciliation.
+   *
+   * A Case that holds the PR number but no company (written before the company
+   * was required) still counts as a clash, since nothing proves it belongs to
+   * another company.
    */
-  function assertPrNoUnique(prNo, exceptCaseId) {
+  function assertPrNoUnique(prNo, company, exceptCaseId) {
     var wanted = String(prNo || '').trim().toUpperCase();
     if (!wanted) return;
+    var wantedCompany = String(company || '').trim().toUpperCase();
     var clash = null;
     Repository.query('Cases').forEach(function (c) {
       if (clash || c.Case_ID === exceptCaseId) return;
-      if (String(c.PR_No || '').trim().toUpperCase() === wanted) clash = c;
+      if (String(c.PR_No || '').trim().toUpperCase() !== wanted) return;
+      var theirCompany = String(c.Company_Code || '').trim().toUpperCase();
+      if (!theirCompany || !wantedCompany || theirCompany === wantedCompany) clash = c;
     });
     if (clash) {
-      throw Err.duplicate('เลข PR "' + String(prNo).trim() + '" ถูกใช้กับงาน ' + clash.Case_ID + ' แล้ว',
+      var clashCompany = String(clash.Company_Code || '').trim();
+      var companyText = clashCompany ? ' ของ ' + Config.labelOf('COMPANY', clashCompany) : '';
+      throw Err.duplicate('เลข PR "' + String(prNo).trim() + '"' + companyText +
+        ' ถูกใช้กับงาน ' + clash.Case_ID + ' แล้ว',
         { field: 'PR_No', caseId: clash.Case_ID });
     }
   }
@@ -96,7 +109,7 @@ var Rules = (function () {
       throw Err.ruleViolation('ปิดงานไม่ได้: ' + verdict.blockers.join(' · '),
         { blockers: verdict.blockers });
     }
-    assertPrNoUnique(verdict.prNo, ctx.caseRecord.Case_ID);
+    assertPrNoUnique(verdict.prNo, verdict.company, ctx.caseRecord.Case_ID);
   }
 
   /**
